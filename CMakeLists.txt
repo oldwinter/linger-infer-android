@@ -21,6 +21,7 @@ endif()
 # headers from the pinned Khronos checkout while linking the platform Vulkan ABI.
 set(Vulkan_INCLUDE_DIR "${LINGER_VULKAN_HEADERS_DIR}/include" CACHE PATH "Vulkan header directory" FORCE)
 set(Vulkan_INCLUDE_DIRS "${LINGER_VULKAN_HEADERS_DIR}/include" CACHE PATH "Vulkan header directories" FORCE)
+include_directories(SYSTEM "${Vulkan_INCLUDE_DIR}")
 if(ANDROID)
   find_library(LINGER_ANDROID_VULKAN_LIBRARY
     NAMES vulkan
@@ -31,6 +32,9 @@ if(ANDROID)
   endif()
 endif()
 set(Vulkan_GLSLC_EXECUTABLE "" CACHE FILEPATH "Host glslc used for Vulkan shader generation")
+if(NOT Vulkan_GLSLC_EXECUTABLE AND DEFINED ENV{VULKAN_GLSLC_EXECUTABLE})
+  set(Vulkan_GLSLC_EXECUTABLE "$ENV{VULKAN_GLSLC_EXECUTABLE}" CACHE FILEPATH "Host glslc used for Vulkan shader generation" FORCE)
+endif()
 if(NOT Vulkan_GLSLC_EXECUTABLE)
   find_program(Vulkan_GLSLC_EXECUTABLE NAMES glslc)
 endif()
