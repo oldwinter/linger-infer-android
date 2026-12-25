@@ -17,12 +17,14 @@ jobs:
         run: |
           set -euo pipefail
           sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          host_tag="${HOST_TAG:-linux-x86_64}"
           sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
           test -x "$sdkmanager"
           echo "ANDROID_HOME=$sdk" >>"$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$sdk" >>"$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
+          echo "HOST_TAG=$host_tag" >>"$GITHUB_ENV"
           echo "$sdk/cmdline-tools/latest/bin" >>"$GITHUB_PATH"
           echo "$sdk/platform-tools" >>"$GITHUB_PATH"
           missing=()
@@ -44,6 +46,9 @@ jobs:
           fi
           echo "$(dirname "$glslc")" >>"$GITHUB_PATH"
           echo "VULKAN_GLSLC_EXECUTABLE=$glslc" >>"$GITHUB_ENV"
+          vulkan_library="$sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/$host_tag/sysroot/usr/lib/aarch64-linux-android/26/libvulkan.so"
+          test -f "$vulkan_library"
+          echo "VULKAN_LIBRARY=$vulkan_library" >>"$GITHUB_ENV"
           "$glslc" --version
       - run: >-
           cmake -S . -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -52,7 +57,7 @@ jobs:
           -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON
           -DVulkan_INCLUDE_DIR="$GITHUB_WORKSPACE/third_party/Vulkan-Headers/include"
           -DVulkan_GLSLC_EXECUTABLE="$VULKAN_GLSLC_EXECUTABLE"
-          -DVulkan_LIBRARY="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libvulkan.so"
+          -DVulkan_LIBRARY="$VULKAN_LIBRARY"
           -DCMAKE_MAKE_PROGRAM="$ANDROID_SDK_ROOT/cmake/3.22.1/bin/ninja"
           -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON -DLINGER_ENABLE_LLAMA=ON
       - run: cmake --build build-android --parallel 2
