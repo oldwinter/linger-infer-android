@@ -40,7 +40,7 @@ external fun engineVersion(): String
 external fun probeHardware(blacklistPath: String?): String
 external fun create(kvCacheDir: String?, blacklistPath: String?): Long
 external fun loadModel(handle: Long, model: String, mmproj: String?, context: Int, threads: Int, accelerator: Int, kvQuant: Int, visionResolution: Int): Int
-external fun generateTurn(handle: Long, requestSeq: Long, prompt: String, thinking: Int, temperature: Float, topP: Float, maxTokens: Int, modelFamily: String?, callback: Callbacks): Int
+external fun generateTurn(handle: Long, requestSeq: Long, sessionId: String?, prompt: String, thinking: Int, temperature: Float, topP: Float, maxTokens: Int, modelFamily: String?, callback: Callbacks): Int
 external fun cancel(handle: Long, requestSeq: Long): Int
 external fun setVisionResolution(handle: Long, maxEdge: Int): Int
 external fun trimMemory(handle: Long, level: Int): Int

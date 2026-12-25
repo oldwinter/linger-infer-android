@@ -7,7 +7,7 @@ import struct
 import sys
 
 PT_LOAD, PT_DYNAMIC = 1, 2
-DT_NULL, DT_NEEDED, DT_STRTAB = 0, 1, 5
+DT_NULL, DT_NEEDED, DT_STRTAB, DT_STRSZ = 0, 1, 5, 10
 
 
 def verify(path: pathlib.Path) -> None:
@@ -48,6 +48,7 @@ def verify(path: pathlib.Path) -> None:
 
     needed_offsets: list[int] = []
     strtab: int | None = None
+    strsz: int | None = None
     if dynamic is not None:
         dynamic_offset, dynamic_size = dynamic
         if dynamic_size == 0 or dynamic_offset + dynamic_size > len(data):
@@ -61,6 +62,7 @@ def verify(path: pathlib.Path) -> None:
                 found_null = True; break
             if tag == DT_NEEDED: needed_offsets.append(value)
             elif tag == DT_STRTAB: strtab = value
+            elif tag == DT_STRSZ: strsz = value
         if not found_null:
             raise ValueError(f"{path}: PT_DYNAMIC has no DT_NULL terminator")
 
@@ -79,7 +81,13 @@ def verify(path: pathlib.Path) -> None:
         start = vaddr_to_offset(strtab) + relative
         if start < 0 or start >= len(data):
             raise ValueError(f"{path}: DT_NEEDED string offset outside file")
-        end = data.find(b"\0", start)
+        string_limit = len(data)
+        if strsz is not None:
+            table_start = vaddr_to_offset(strtab)
+            if strsz > len(data) - table_start:
+                raise ValueError(f"{path}: DT_STRSZ exceeds file")
+            string_limit = table_start + strsz
+        end = data.find(b"\0", start, string_limit)
         if end == -1:
             raise ValueError(f"{path}: unterminated DT_NEEDED string")
         return data[start:end].decode("utf-8", "replace")

@@ -16,6 +16,10 @@ jobs:
         run: cmake -S . -B build -DBUILD_TESTING=ON -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON
       - name: Build and run ctest
         run: cmake --build build --parallel 2 && ctest --test-dir build --output-on-failure
+      - name: Configure Release host
+        run: cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON
+      - name: Build and run Release ctest
+        run: cmake --build build-release --parallel 2 && ctest --test-dir build-release --output-on-failure
       - name: Script checks
         run: python3 scripts/check_llama_commit.py && python3 scripts/check_vulkan_headers.py && python3 -m py_compile scripts/verify_elf_16k.py && bash -n scripts/bench_dimensity_adb.sh
   android:

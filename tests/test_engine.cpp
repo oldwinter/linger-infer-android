@@ -1,67 +1,118 @@
 #include "linger_infer_capi.h"
 #include "prompt_utils.h"
-#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
+#define REQUIRE(condition)                                                     \
+  do {                                                                         \
+    if (!(condition)) {                                                        \
+      std::fprintf(stderr, "REQUIRE failed at %s:%d: %s\n", __FILE__,          \
+                   __LINE__, #condition);                                      \
+      std::abort();                                                            \
+    }                                                                          \
+  } while (false)
+
 namespace {
-void collect_chunk(const char * text, size_t length, void * user) {
+void collect_chunk(const char *text, size_t length, void *user) {
   static_cast<std::string *>(user)->append(text, length);
 }
-}
+} // namespace
 
 int main() {
-  assert(linger_infer_abi_version() == 1);
-  assert(std::string(linger_infer_engine_version()) == "0.1.0");
+  REQUIRE(linger_infer_abi_version() == 1);
+  REQUIRE(std::string(linger_infer_engine_version()) == "0.1.0");
 
   std::string thought;
   std::string visible;
-  linger::internal::ThinkStreamFilter filter([&](std::string_view chunk, bool is_thought) {
-    (is_thought ? thought : visible).append(chunk);
-  });
+  linger::internal::ThinkStreamFilter filter(
+      [&](std::string_view chunk, bool is_thought) {
+        (is_thought ? thought : visible).append(chunk);
+      });
   filter.feed("pre<thi");
   filter.feed("nk>a<think>b</think>c</think>post");
   filter.finish();
-  assert(thought == "abc");
-  assert(visible == "prepost");
-  assert(linger::internal::strip_closed_thinking_blocks("a<think>x</think>b") == "ab");
-  assert(linger::internal::strip_closed_thinking_blocks("a<think>x") == "a<think>x");
+  REQUIRE(thought == "abc");
+  REQUIRE(visible == "prepost");
+  REQUIRE(linger::internal::strip_closed_thinking_blocks(
+              "a<think>x</think>b") == "ab");
+  REQUIRE(linger::internal::strip_closed_thinking_blocks("a<think>x") ==
+          "a<think>x");
 
-  const auto root = std::filesystem::temp_directory_path() / "linger-kv-test-root";
+  std::string utf8_visible;
+  linger::internal::ThinkStreamFilter utf8_filter(
+      [&](std::string_view chunk, bool thought_chunk) {
+        if (!thought_chunk)
+          utf8_visible.append(chunk);
+      });
+  utf8_filter.feed("\xE4");
+  utf8_filter.feed("\xB8\xAD");
+  utf8_filter.feed("\xF0\x9F");
+  utf8_filter.feed("\x98\x80");
+  utf8_filter.finish();
+  REQUIRE(utf8_visible == "中😀");
+
+  const auto root =
+      std::filesystem::temp_directory_path() / "linger-kv-test-root";
   std::filesystem::remove_all(root);
   std::filesystem::create_directories(root);
   std::string value = "snapshot";
-  assert(linger::internal::write_kv_snapshot(root, "session.kv", "model", 128, LINGER_KV_Q8_0, value));
+  REQUIRE(linger::internal::write_kv_snapshot(root, "session.kv", "model", 128,
+                                              LINGER_KV_Q8_0, value));
   std::string got;
-  assert(linger::internal::read_kv_snapshot(root, "session.kv", "model", 128, LINGER_KV_Q8_0, got));
-  assert(got == value);
-  assert(!linger::internal::read_kv_snapshot(root, "session.kv", "other", 128, LINGER_KV_Q8_0, got));
-  assert(!linger::internal::write_kv_snapshot(root, "../escape.kv", "model", 128, LINGER_KV_Q8_0, value));
-  assert(!linger::internal::read_kv_snapshot(root, "../escape.kv", "model", 128, LINGER_KV_Q8_0, got));
-  assert(!linger::internal::read_kv_snapshot(root, "session.kv", "model", 64, LINGER_KV_Q8_0, got));
+  REQUIRE(linger::internal::read_kv_snapshot(root, "session.kv", "model", 128,
+                                             LINGER_KV_Q8_0, got));
+  REQUIRE(got == value);
+  REQUIRE(!linger::internal::read_kv_snapshot(root, "session.kv", "other", 128,
+                                              LINGER_KV_Q8_0, got));
+  REQUIRE(!linger::internal::write_kv_snapshot(root, "../escape.kv", "model",
+                                               128, LINGER_KV_Q8_0, value));
+  REQUIRE(!linger::internal::read_kv_snapshot(root, "../escape.kv", "model",
+                                              128, LINGER_KV_Q8_0, got));
+  REQUIRE(!linger::internal::read_kv_snapshot(root, "session.kv", "model", 64,
+                                              LINGER_KV_Q8_0, got));
   {
-    std::fstream file(root / "session.kv", std::ios::in | std::ios::out | std::ios::binary);
-    file.seekp(40); char corrupted = 0xff; file.write(&corrupted, 1);
+    std::fstream file(root / "session.kv",
+                      std::ios::in | std::ios::out | std::ios::binary);
+    file.seekp(40);
+    char corrupted = 0xff;
+    file.write(&corrupted, 1);
   }
-  assert(!linger::internal::read_kv_snapshot(root, "session.kv", "model", 128, LINGER_KV_Q8_0, got));
-  assert(linger::internal::write_kv_snapshot(root, "session.kv", "model", 128, LINGER_KV_Q8_0, value));
+  REQUIRE(!linger::internal::read_kv_snapshot(root, "session.kv", "model", 128,
+                                              LINGER_KV_Q8_0, got));
+  REQUIRE(linger::internal::write_kv_snapshot(root, "session.kv", "model", 128,
+                                              LINGER_KV_Q8_0, value));
   std::filesystem::resize_file(root / "session.kv", 10);
-  assert(!linger::internal::read_kv_snapshot(root, "session.kv", "model", 128, LINGER_KV_Q8_0, got));
+  REQUIRE(!linger::internal::read_kv_snapshot(root, "session.kv", "model", 128,
+                                              LINGER_KV_Q8_0, got));
 
   const auto blacklist = root / "vulkan.sentinel";
   {
     std::ofstream pending(blacklist);
     pending << "PENDING:1:test-device\n";
   }
+  LingerHardwareProbeResult null_probe{};
+  null_probe.struct_size = sizeof(null_probe);
+  null_probe.abi_version = LINGER_INFER_ABI_VERSION;
+  REQUIRE(linger_infer_probe_hardware(nullptr, &null_probe) == 0);
+
   LingerHardwareProbeResult probe{};
   probe.struct_size = sizeof(probe);
   probe.abi_version = LINGER_INFER_ABI_VERSION;
-  assert(linger_infer_probe_hardware(blacklist.c_str(), &probe) == 0);
-  assert(probe.vulkan_available == 0 && probe.vulkan_blacklisted == 1);
-  assert(std::ifstream(blacklist).good());
-  assert(std::string(probe.active_backend) == "kleidiai-cpu");
+  REQUIRE(linger_infer_probe_hardware(blacklist.c_str(), &probe) == 0);
+  REQUIRE(probe.vulkan_available == 0 && probe.vulkan_blacklisted == 1);
+  REQUIRE(std::ifstream(blacklist).good());
+  REQUIRE(std::string(probe.active_backend) == "kleidiai-cpu");
+  {
+    std::ifstream marker(blacklist);
+    std::string marker_text((std::istreambuf_iterator<char>(marker)), {});
+    REQUIRE(marker_text == "BLACKLISTED:1:test-device\n");
+  }
 
   LingerEngineConfig cfg{};
   cfg.struct_size = sizeof(cfg);
@@ -69,18 +120,23 @@ int main() {
   cfg.max_context_tokens = 512;
   cfg.kv_cache_dir = root.c_str();
   cfg.blacklist_path = blacklist.c_str();
-  LingerEngineHandle * handle = nullptr;
+  LingerEngineHandle *handle = nullptr;
   char error[256]{};
-  assert(linger_infer_create(&cfg, &handle, error, sizeof(error)) == 0 && handle);
+  REQUIRE(linger_infer_create(&cfg, &handle, error, sizeof(error)) == 0 &&
+          handle);
 
   LingerLoadModelParams missing{};
   missing.struct_size = sizeof(missing);
   missing.abi_version = LINGER_INFER_ABI_VERSION;
   missing.primary_path = "/tmp/nonexistent-linger-model.gguf";
-  assert(linger_infer_load_model(handle, &missing, nullptr, error, sizeof(error)) != 0);
+  REQUIRE(linger_infer_load_model(handle, &missing, nullptr, error,
+                                  sizeof(error)) != 0);
 
   const auto fixture = root / "fixture.gguf";
-  { std::ofstream file(fixture); file << "host fixture"; }
+  {
+    std::ofstream file(fixture);
+    file << "host fixture";
+  }
   LingerLoadModelParams params{};
   params.struct_size = sizeof(params);
   params.abi_version = LINGER_INFER_ABI_VERSION;
@@ -89,7 +145,9 @@ int main() {
   LingerLoadModelResult loaded{};
   loaded.struct_size = sizeof(loaded);
   loaded.abi_version = LINGER_INFER_ABI_VERSION;
-  assert(linger_infer_load_model(handle, &params, &loaded, error, sizeof(error)) == 0 && loaded.loaded);
+  REQUIRE(linger_infer_load_model(handle, &params, &loaded, error,
+                                  sizeof(error)) == 0 &&
+          loaded.loaded);
 
   std::string generated;
   LingerGenerateCallbacks callbacks{};
@@ -105,12 +163,35 @@ int main() {
   LingerInferenceMetrics metrics{};
   metrics.struct_size = sizeof(metrics);
   metrics.abi_version = LINGER_INFER_ABI_VERSION;
-  assert(linger_infer_generate_turn(handle, &request, callbacks, &metrics, error, sizeof(error)) == 0);
-  assert(generated == "hello");
-  assert(linger_infer_cancel(handle, 40) == 0);
-  assert(linger_infer_trim_memory(handle, 80) == 0);
-  linger_infer_unload(handle);
+  REQUIRE(linger_infer_generate_turn(handle, &request, callbacks, &metrics,
+                                     error, sizeof(error)) == 0);
+  REQUIRE(generated == "hello");
+  request.request_seq = 42;
+  REQUIRE(linger_infer_cancel(handle, 42) == 0);
+  REQUIRE(linger_infer_generate_turn(handle, &request, callbacks, &metrics,
+                                     error, sizeof(error)) != 0);
+  request.request_seq = 43;
+  REQUIRE(linger_infer_generate_turn(handle, &request, callbacks, &metrics,
+                                     error, sizeof(error)) == 0);
+  REQUIRE(linger_infer_trim_memory(handle, 80) == 0);
+
+  std::vector<std::thread> workers;
+  for (int i = 0; i < 8; ++i) {
+    workers.emplace_back([&, sequence = static_cast<uint64_t>(100 + i)] {
+      LingerGenerateRequest concurrent = request;
+      concurrent.request_seq = sequence;
+      LingerInferenceMetrics local_metrics{};
+      local_metrics.struct_size = sizeof(local_metrics);
+      local_metrics.abi_version = LINGER_INFER_ABI_VERSION;
+      char local_error[256]{};
+      linger_infer_generate_turn(handle, &concurrent, callbacks, &local_metrics,
+                                 local_error, sizeof(local_error));
+    });
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(1));
   linger_infer_destroy(handle);
+  for (auto &worker : workers)
+    worker.join();
   std::filesystem::remove_all(root);
   return 0;
 }
