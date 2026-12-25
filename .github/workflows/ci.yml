@@ -1,0 +1,39 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: {submodules: recursive}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Configure and test host
+        run: cmake -S . -B build -DBUILD_TESTING=ON -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON
+      - name: Build and run ctest
+        run: cmake --build build --parallel 2 && ctest --test-dir build --output-on-failure
+      - name: Script checks
+        run: python3 -m py_compile scripts/verify_elf_16k.py && bash -n scripts/bench_dimensity_adb.sh
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: {submodules: recursive}
+      - uses: android-actions/setup-android@v3
+      - name: Install NDK and CMake
+        run: sudo apt-get update && sudo apt-get install -y glslc && sdkmanager 'ndk;27.2.12479018' 'cmake;3.22.1' 'build-tools;35.0.0'
+      - name: Configure arm64-v8a
+        run: >-
+          cmake -S . -B build-android -G Ninja
+          -DCMAKE_BUILD_TYPE=Release -DANDROID_ABI=arm64-v8a
+          -DANDROID_PLATFORM=android-26 -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake"
+          -DCMAKE_MAKE_PROGRAM="$ANDROID_SDK_ROOT/cmake/3.22.1/bin/ninja"
+          -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON -DLINGER_ENABLE_LLAMA=ON
+      - name: Build arm64-v8a
+        run: cmake --build build-android --parallel 2
+      - name: Verify 16 KiB ELF
+        run: python3 scripts/verify_elf_16k.py build-android

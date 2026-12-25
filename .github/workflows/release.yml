@@ -1,0 +1,37 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: {submodules: recursive, fetch-depth: 0}
+      - uses: android-actions/setup-android@v3
+      - run: sudo apt-get update && sudo apt-get install -y glslc && sdkmanager 'ndk;27.2.12479018' 'cmake;3.22.1' 'build-tools;35.0.0'
+      - run: >-
+          cmake -S . -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26
+          -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake"
+          -DCMAKE_MAKE_PROGRAM="$ANDROID_SDK_ROOT/cmake/3.22.1/bin/ninja"
+          -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON -DLINGER_ENABLE_LLAMA=ON
+      - run: cmake --build build-android --parallel 2
+      - run: python3 scripts/verify_elf_16k.py build-android
+      - name: Package artifacts
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist/lib dist/include
+          cp build-android/liblinger_infer.so dist/lib/
+          cp build-android/liblinger_infer_jni.so dist/lib/
+          cp build-android/linger-infer-bench dist/
+          cp include/linger_infer_capi.h dist/include/
+          cp scripts/bench_dimensity_adb.sh dist/
+          printf '{"version":"%s","abi":"arm64-v8a"}\n' "$version" > dist/manifest.json
+          (cd dist && sha256sum $(find . -type f | sort) > SHA256SUMS.txt)
+          tar -czf "linger-infer-android-${version}-arm64-v8a.tar.gz" -C dist .
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: linger-infer-android-*-arm64-v8a.tar.gz
