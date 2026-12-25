@@ -10,6 +10,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {submodules: recursive, fetch-depth: 0}
+      - name: Verify locked native dependencies
+        run: python3 scripts/check_llama_commit.py && python3 scripts/check_vulkan_headers.py
       - name: Install NDK and CMake
         timeout-minutes: 15
         run: |
@@ -41,11 +43,16 @@ jobs:
             glslc="$(command -v glslc)"
           fi
           echo "$(dirname "$glslc")" >>"$GITHUB_PATH"
+          echo "VULKAN_GLSLC_EXECUTABLE=$glslc" >>"$GITHUB_ENV"
           "$glslc" --version
       - run: >-
           cmake -S . -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release
           -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26
           -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
+          -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON
+          -DVulkan_INCLUDE_DIR="$GITHUB_WORKSPACE/third_party/Vulkan-Headers/include"
+          -DVulkan_GLSLC_EXECUTABLE="$VULKAN_GLSLC_EXECUTABLE"
+          -DVulkan_LIBRARY="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libvulkan.so"
           -DCMAKE_MAKE_PROGRAM="$ANDROID_SDK_ROOT/cmake/3.22.1/bin/ninja"
           -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON -DLINGER_ENABLE_LLAMA=ON
       - run: cmake --build build-android --parallel 2

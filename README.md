@@ -17,4 +17,6 @@ python3 scripts/verify_elf_16k.py build/liblinger_infer.so
 
 Android builds use NDK 27.2.12479018, CMake 3.22.1, API 26, `arm64-v8a`, C++20,
 KleidiAI CPU dispatch, Vulkan compute, flexible page sizes, and a 16 KiB linker
-page size. See [ABI and JNI](docs/ABI_AND_JNI.md) for integration details.
+page size. Vulkan-Hpp comes from the pinned Khronos Vulkan-Headers 1.4.321
+submodule while Vulkan linking remains against the NDK `libvulkan.so`. See
+[ABI and JNI](docs/ABI_AND_JNI.md) for integration details.
