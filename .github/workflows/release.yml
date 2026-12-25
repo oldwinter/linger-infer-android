@@ -10,6 +10,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {submodules: recursive, fetch-depth: 0}
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: linger-infer-android-ccache-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', '.gitmodules') }}
       - name: Verify locked native dependencies
         run: python3 scripts/check_llama_commit.py && python3 scripts/check_vulkan_headers.py
       - name: Install NDK and CMake
@@ -45,6 +50,7 @@ jobs:
             glslc="$(command -v glslc)"
           fi
           echo "$(dirname "$glslc")" >>"$GITHUB_PATH"
+          sudo apt-get install -y ccache
           echo "VULKAN_GLSLC_EXECUTABLE=$glslc" >>"$GITHUB_ENV"
           vulkan_library="$sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/$host_tag/sysroot/usr/lib/aarch64-linux-android/29/libvulkan.so"
           test -f "$vulkan_library"
@@ -59,9 +65,28 @@ jobs:
           -DVulkan_GLSLC_EXECUTABLE="$VULKAN_GLSLC_EXECUTABLE"
           -DVulkan_LIBRARY="$VULKAN_LIBRARY"
           -DCMAKE_MAKE_PROGRAM="$ANDROID_SDK_ROOT/cmake/3.22.1/bin/ninja"
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON -DGGML_OPENMP=OFF -DLINGER_ENABLE_LLAMA=ON
       - run: cmake --build build-android --parallel 2
-      - run: python3 scripts/verify_elf_16k.py build-android
+      - name: Verify 16 KiB ELF
+        run: |
+          set -euo pipefail
+          llvm_readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$HOST_TAG/bin/llvm-readelf"
+          test -x "$llvm_readelf"
+          mapfile -t libraries < <(find build-android -type f -name '*.so' -print | sort)
+          test "${#libraries[@]}" -gt 0
+          for so in "${libraries[@]}"; do
+            echo "===== $so program headers ====="
+            "$llvm_readelf" -lW "$so" | awk '/LOAD/{print}'
+            echo "===== $so dynamic dependencies ====="
+            dynamic="$($llvm_readelf -d "$so")"
+            printf '%s\n' "$dynamic" | grep -E 'NEEDED|SONAME' || true
+            if printf '%s\n' "$dynamic" | grep -Eq 'Shared library: \[[^]]*/|Shared library: \[libomp\.so([.]|])'; then
+              echo "ERROR: forbidden absolute DT_NEEDED path or libomp dependency in $so" >&2
+              exit 1
+            fi
+          done
+          python3 scripts/verify_elf_16k.py build-android
       - name: Package artifacts
         run: |
           version="${GITHUB_REF_NAME#v}"

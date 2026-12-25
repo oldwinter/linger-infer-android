@@ -10,8 +10,12 @@ def verify(path: pathlib.Path) -> None:
     endian = '<' if data[5] == 1 else '>'
     machine = struct.unpack_from(endian+'H', data, 18)[0]
     if machine != 183: raise ValueError(f'{path}: expected AArch64 e_machine=183, got {machine}')
-    phoff, phentsize, phnum = struct.unpack_from(endian+'QHH', data, 32)
+    # Elf64_Ehdr places e_phoff at 32, e_phentsize at 54, and e_phnum at 56.
+    # These fields are not contiguous, so do not unpack them as QHH at 32.
+    phoff = struct.unpack_from(endian + 'Q', data, 32)[0]
+    phentsize, phnum = struct.unpack_from(endian + 'HH', data, 54)
     if phentsize < 56 or not phnum: raise ValueError(f'{path}: invalid program header table')
+    if phoff + phentsize * phnum > len(data): raise ValueError(f'{path}: program headers outside file')
     loads=[]; aligns=[]; dynamic=None
     for index in range(phnum):
         off=phoff+index*phentsize
@@ -42,7 +46,7 @@ def verify(path: pathlib.Path) -> None:
                 name=data[start:end].decode('utf-8','replace')
                 if '/' in name: raise ValueError(f'{path}: absolute/path DT_NEEDED {name!r}')
                 needed.append(name)
-    print(f'OK {path}: AArch64 ELF64, PT_LOAD min_align={min(aligns)}, DT_NEEDED={needed}')
+    print(f'OK {path}: AArch64 ELF64, PT_LOAD aligns={aligns}, DT_NEEDED={needed}')
 
 def main() -> int:
     parser=argparse.ArgumentParser(); parser.add_argument('path'); args=parser.parse_args(); root=pathlib.Path(args.path)

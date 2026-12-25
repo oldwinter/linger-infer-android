@@ -88,10 +88,12 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_executable(linger_infer_tests tests/test_engine.cpp src/prompt_utils.cpp)
   target_include_directories(linger_infer_tests PRIVATE include src)
   target_link_libraries(linger_infer_tests PRIVATE linger_infer)
   add_test(NAME linger_infer_tests COMMAND linger_infer_tests)
+  add_test(NAME verify_elf_16k_tests COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_verify_elf.py)
 endif()
 
 install(TARGETS linger_infer linger-infer-bench RUNTIME DESTINATION bin LIBRARY DESTINATION lib ARCHIVE DESTINATION lib)
