@@ -1,108 +1,309 @@
 #include "linger_infer_capi.h"
+#include "prompt_utils.h"
 #if defined(LINGER_WITH_LLAMA)
 #include "llama.h"
+#include "ggml-backend.h"
+#include "mtmd.h"
+#include "mtmd-helper.h"
 #endif
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
-#include <unordered_set>
 #include <vector>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
 namespace {
 constexpr uint32_t kAbi = LINGER_INFER_ABI_VERSION;
-void err(char* dst, size_t cap, const char* msg) { if (dst && cap) { std::strncpy(dst, msg, cap - 1); dst[cap - 1] = 0; } }
-bool valid(uint32_t size, uint32_t abi, size_t expected) { return abi == kAbi && size >= expected; }
-std::string read_file(const char* path) { std::ifstream f(path ? path : ""); std::stringstream s; s << f.rdbuf(); return s.str(); }
-bool has_token(const std::string& s, const char* token) { return s.find(token) != std::string::npos; }
-uint32_t cpu_count_with_freq(const std::string& root, long min_freq, long max_freq) {
-  uint32_t count = 0;
-  std::error_code ec;
-  if (!fs::exists(root, ec)) return 0;
-  for (const auto& e : fs::directory_iterator(root, ec)) {
-    if (!e.is_directory() || e.path().filename().string().rfind("cpu", 0) != 0) continue;
-    std::ifstream f(e.path() / "cpufreq/cpuinfo_max_freq"); long value = 0; if (f >> value && value >= min_freq && value <= max_freq) ++count;
-  }
-  return count;
+void set_error(char * dst, size_t cap, const std::string & message) { if (dst && cap) { std::strncpy(dst, message.c_str(), cap - 1); dst[cap - 1] = 0; } }
+bool input_ok(uint32_t size, uint32_t abi, size_t minimum) { return abi == kAbi && size >= minimum; }
+template <typename T> T copy_input(const T * source) { T output{}; if (source) std::memcpy(&output, source, std::min<size_t>(source->struct_size, sizeof(output))); return output; }
+template <typename T> bool output_ok(const T * output) { return output && output->struct_size >= sizeof(uint32_t) * 2 && output->abi_version == kAbi; }
+template <typename T> void copy_output(T * destination, const T & value) { if (!destination) return; const auto n = std::min<size_t>(destination->struct_size, sizeof(value)); std::memcpy(destination, &value, n); destination->struct_size = static_cast<uint32_t>(n); }
+std::string read_file(const char * path) { std::ifstream file(path ? path : ""); std::stringstream content; content << file.rdbuf(); return content.str(); }
+bool feature_token(const std::string & text, const char * wanted) {
+  std::istringstream lines(text); std::string line, key, value;
+  while (std::getline(lines, line)) { const auto colon = line.find(':'); if (colon == std::string::npos) continue; key = line.substr(0, colon); key.erase(std::remove_if(key.begin(), key.end(), [](unsigned char c) { return std::isspace(c); }), key.end()); if (key != "Features" && key != "features") continue; std::istringstream tokens(line.substr(colon + 1)); while (tokens >> value) if (value == wanted) return true; }
+  return false;
 }
-std::string fingerprint(const LingerHardwareProbeResult& p) { return std::string(p.vulkan_device_name) + "-" + std::to_string(p.vulkan_driver_version) + "-abi1"; }
-bool blacklisted(const char* path, const LingerHardwareProbeResult& p) { if (!path || !*path) return false; std::ifstream f(path); std::string line, key = fingerprint(p); while (std::getline(f, line)) if (line == key) return true; return false; }
-void set_probe_defaults(LingerHardwareProbeResult& p) { p.struct_size = sizeof(p); p.abi_version = kAbi; std::strncpy(p.active_backend, "kleidiai-cpu", sizeof(p.active_backend)-1); }
+std::vector<std::pair<std::string, long>> cpu_frequencies(const std::string & root) {
+  std::vector<std::pair<std::string, long>> result; std::error_code ec;
+  if (!fs::exists(root, ec)) return result;
+  for (const auto & entry : fs::directory_iterator(root, ec)) {
+    const auto name = entry.path().filename().string(); if (!entry.is_directory() || name.size() < 4 || name.rfind("cpu", 0) != 0 || !std::all_of(name.begin() + 3, name.end(), ::isdigit)) continue;
+    std::ifstream input(entry.path() / "cpufreq/cpuinfo_max_freq"); long frequency = 0; if (input >> frequency) result.emplace_back(name, frequency);
+  }
+  return result;
+}
+std::string fingerprint(const LingerHardwareProbeResult & probe) { return std::string(probe.vulkan_device_name) + ":" + std::to_string(probe.vulkan_driver_version); }
+bool write_probe_state(const std::string & path, const std::string & value) {
+  if (path.empty()) return true; const auto temporary = path + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+  std::ofstream output(temporary, std::ios::trunc); if (!output) return false; output << value << '\n'; output.flush(); output.close();
+  int fd = ::open(temporary.c_str(), O_RDONLY | O_CLOEXEC); if (fd < 0 || ::fsync(fd) != 0) { if (fd >= 0) ::close(fd); ::unlink(temporary.c_str()); return false; } ::close(fd);
+  const bool ok = ::rename(temporary.c_str(), path.c_str()) == 0;
+  if (!ok) { ::unlink(temporary.c_str()); return false; }
+  fs::path parent = fs::path(path).parent_path(); if (parent.empty()) parent = ".";
+  int dir_fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  const bool synced = dir_fd >= 0 && ::fsync(dir_fd) == 0;
+  if (dir_fd >= 0) ::close(dir_fd);
+  return synced;
+}
+std::string probe_state(const std::string & path) { return path.empty() ? std::string{} : read_file(path.c_str()); }
+uint32_t rss_mb() { std::ifstream input("/proc/self/statm"); uint64_t pages = 0; input >> pages; return static_cast<uint32_t>((pages * static_cast<uint64_t>(::sysconf(_SC_PAGESIZE))) / (1024 * 1024)); }
+#if defined(LINGER_WITH_LLAMA)
+std::once_flag backend_once;
+void init_llama_backend() { llama_backend_init(); std::atexit([] { llama_backend_free(); }); }
+void ensure_llama_backend() { std::call_once(backend_once, init_llama_backend); }
+bool vulkan_backend_available(std::string & name) {
+  const auto reg = ggml_backend_reg_by_name("Vulkan"); if (!reg || ggml_backend_reg_dev_count(reg) == 0) return false;
+  const auto device = ggml_backend_reg_dev_get(reg, 0); name = ggml_backend_dev_description(device); return true;
+}
+#endif
 }
 
 struct LingerEngineHandle {
-  std::mutex mu;
-  std::atomic<uint64_t> cancelled{0};
-  uint64_t request_seq = 0;
+  std::mutex state_mu, generation_mu;
+  std::condition_variable idle_cv;
+  std::atomic<uint64_t> active_request_seq{0}, cancelled_request_seq{0};
+  std::atomic<bool> destroying{false};
+  uint32_t active_calls = 0, pending_trim_level = 0;
   bool loaded = false, vision_loaded = false;
   uint32_t max_context = 4096, cpu_threads = 1, vision_resolution = 512;
   LingerAccelerator accelerator = LINGER_ACCELERATOR_AUTO;
   LingerKvCacheQuant kv = LINGER_KV_Q8_0;
-  std::string model_path, mmproj_path, kv_dir, blacklist_path, backend = "kleidiai-cpu";
+  std::string model_path, mmproj_path, kv_dir, blacklist_path, backend = "host-mock";
+#if defined(LINGER_WITH_LLAMA)
+  llama_model * model = nullptr;
+  llama_context * context = nullptr;
+  mtmd_context * mmproj = nullptr;
+#endif
 };
 
 extern "C" uint32_t linger_infer_abi_version(void) { return kAbi; }
-extern "C" const char* linger_infer_engine_version(void) { return LINGER_INFER_ENGINE_VERSION; }
-extern "C" int linger_infer_probe_hardware(const char* blacklist_path, LingerHardwareProbeResult* out) {
-  if (!out || out->struct_size < sizeof(uint32_t) * 2) return -1;
-  LingerHardwareProbeResult p{}; set_probe_defaults(p);
-  std::string cpu = read_file("/proc/cpuinfo");
-  p.has_sme2 = has_token(cpu, "sme2"); p.has_i8mm = has_token(cpu, "i8mm"); p.has_dotprod = has_token(cpu, "asimddp"); p.has_bf16 = has_token(cpu, "bf16");
-  std::vector<std::string> isa; if (p.has_sme2) isa.emplace_back("sme2"); if (p.has_i8mm) isa.emplace_back("i8mm"); if (p.has_dotprod) isa.emplace_back("dotprod"); if (p.has_bf16) isa.emplace_back("bf16");
-  for (size_t i=0; i<isa.size(); ++i) { if (i) std::strncat(p.cpu_isa, ",", sizeof(p.cpu_isa)-std::strlen(p.cpu_isa)-1); std::strncat(p.cpu_isa, isa[i].c_str(), sizeof(p.cpu_isa)-std::strlen(p.cpu_isa)-1); }
-  p.prime_core_count = cpu_count_with_freq("/sys/devices/system/cpu", 2800000, 10000000);
-  p.big_core_count = cpu_count_with_freq("/sys/devices/system/cpu", 1800000, 2799999);
-  if (!p.prime_core_count) p.prime_core_count = std::max(1u, std::thread::hardware_concurrency() / 4);
-  if (!p.big_core_count) p.big_core_count = std::max(1u, std::thread::hardware_concurrency() / 2);
-  p.recommended_cpu_threads = std::max(1u, std::min(8u, p.prime_core_count + p.big_core_count));
-  const char* vk = std::getenv("LINGER_INFER_VULKAN_DEVICE");
-  if (vk && *vk) { p.vulkan_available = 1; std::strncpy(p.vulkan_device_name, vk, sizeof(p.vulkan_device_name)-1); p.vulkan_driver_version = 1; }
-  p.vulkan_blacklisted = blacklisted(blacklist_path, p) ? 1 : 0;
-  if (p.vulkan_available && !p.vulkan_blacklisted) std::strncpy(p.active_backend, "vulkan", sizeof(p.active_backend)-1);
-  std::memcpy(out, &p, std::min<size_t>(out->struct_size, sizeof(p))); return 0;
-}
-extern "C" int linger_infer_create(const LingerEngineConfig* cfg, LingerEngineHandle** out, char* eb, size_t ec) {
-  if (!out || !cfg || !valid(cfg->struct_size, cfg->abi_version, sizeof(LingerEngineConfig))) { err(eb, ec, "invalid engine config"); return -1; }
-  auto* h = new (std::nothrow) LingerEngineHandle; if (!h) { err(eb, ec, "out of memory"); return -2; }
+extern "C" const char * linger_infer_engine_version(void) { return LINGER_INFER_ENGINE_VERSION; }
+
+extern "C" int linger_infer_probe_hardware(const char * blacklist_path, LingerHardwareProbeResult * out) {
+  if (!out || !input_ok(out->struct_size, out->abi_version, LINGER_INFER_HARDWARE_PROBE_RESULT_MIN_SIZE)) return -1;
+  LingerHardwareProbeResult result{}; result.struct_size = sizeof(result); result.abi_version = kAbi; std::strncpy(result.active_backend, "kleidiai-cpu", sizeof(result.active_backend) - 1);
+  const auto cpuinfo = read_file("/proc/cpuinfo"); result.has_sme2 = feature_token(cpuinfo, "sme2"); result.has_i8mm = feature_token(cpuinfo, "i8mm"); result.has_dotprod = feature_token(cpuinfo, "asimddp"); result.has_bf16 = feature_token(cpuinfo, "bf16");
+  std::vector<std::string> features; if (result.has_sme2) features.emplace_back("sme2"); if (result.has_i8mm) features.emplace_back("i8mm"); if (result.has_dotprod) features.emplace_back("dotprod"); if (result.has_bf16) features.emplace_back("bf16");
+  for (size_t i = 0; i < features.size(); ++i) { if (i) std::strncat(result.cpu_isa, ",", sizeof(result.cpu_isa) - std::strlen(result.cpu_isa) - 1); std::strncat(result.cpu_isa, features[i].c_str(), sizeof(result.cpu_isa) - std::strlen(result.cpu_isa) - 1); }
+  auto frequencies = cpu_frequencies("/sys/devices/system/cpu"); std::sort(frequencies.begin(), frequencies.end(), [](auto & a, auto & b) { return a.second > b.second; });
+  std::vector<long> unique; for (const auto & frequency : frequencies) if (std::find(unique.begin(), unique.end(), frequency.second) == unique.end()) unique.push_back(frequency.second);
+  if (!unique.empty()) { result.prime_core_count = static_cast<uint32_t>(std::count_if(frequencies.begin(), frequencies.end(), [&](auto & f) { return f.second == unique.front(); })); if (unique.size() > 1) result.big_core_count = static_cast<uint32_t>(std::count_if(frequencies.begin(), frequencies.end(), [&](auto & f) { return f.second == unique[1]; })); }
+  if (!result.prime_core_count) result.prime_core_count = std::max(1u, std::thread::hardware_concurrency() / 4); if (!result.big_core_count) result.big_core_count = std::max(1u, std::thread::hardware_concurrency() / 2); result.recommended_cpu_threads = std::max(1u, result.prime_core_count + result.big_core_count);
+  const std::string state = probe_state(blacklist_path); const std::string prefix = "PENDING:" + std::to_string(kAbi) + ":"; const std::string blacklist_prefix = "BLACKLISTED:" + std::to_string(kAbi) + ":";
+  // A pending marker means the previous process died while touching Vulkan. Promote it
+  // to a permanent blacklist before loading any Vulkan backend in this process.
+  if (state.rfind(prefix, 0) == 0 || state.rfind(blacklist_prefix, 0) == 0) {
+    result.vulkan_available = 0; result.vulkan_blacklisted = 1;
+    const auto separator = state.find(':', blacklist_prefix.size());
+    const auto device = separator == std::string::npos ? std::string{} : state.substr(separator + 1);
+    write_probe_state(blacklist_path ? blacklist_path : "", blacklist_prefix + device);
+  } else {
 #if defined(LINGER_WITH_LLAMA)
-  llama_backend_init();
+    // Mark the probe before touching the backend. If this process aborts, the next
+    // launch will take the branch above and remain on the CPU path.
+    write_probe_state(blacklist_path ? blacklist_path : "", prefix + "unknown");
+    ensure_llama_backend(); std::string device_name; const bool vk_available = vulkan_backend_available(device_name); if (vk_available) { std::strncpy(result.vulkan_device_name, device_name.c_str(), sizeof(result.vulkan_device_name) - 1); result.vulkan_available = 1; result.vulkan_driver_version = 1; }
+#else
+    const char * override_device = std::getenv("LINGER_INFER_VULKAN_DEVICE"); if (override_device && *override_device) { result.vulkan_available = 1; std::strncpy(result.vulkan_device_name, override_device, sizeof(result.vulkan_device_name) - 1); result.vulkan_driver_version = 1; }
 #endif
-  h->max_context = cfg->max_context_tokens ? cfg->max_context_tokens : 4096; h->cpu_threads = cfg->cpu_threads;
-  h->accelerator = cfg->accelerator; h->kv = cfg->kv_cache_quant; if (cfg->kv_cache_dir) h->kv_dir = cfg->kv_cache_dir; if (cfg->blacklist_path) h->blacklist_path = cfg->blacklist_path;
-  if (!h->cpu_threads) { LingerHardwareProbeResult p{}; p.struct_size=sizeof(p); p.abi_version=kAbi; linger_infer_probe_hardware(h->blacklist_path.c_str(), &p); h->cpu_threads = p.recommended_cpu_threads; }
-  *out = h; return 0;
+    if (result.vulkan_available) {
+      const std::string id = fingerprint(result);
+      // Enumeration completed without a crash, so clear the pending marker.
+      write_probe_state(blacklist_path ? blacklist_path : "", "VERIFIED:" + std::to_string(kAbi) + ":" + id);
+      std::strncpy(result.active_backend, "vulkan", sizeof(result.active_backend) - 1);
+    } else if (blacklist_path && *blacklist_path) {
+      // Preserve a verified marker when Vulkan is simply unavailable. A real
+      // crash is represented by a pending marker and handled above.
+      write_probe_state(blacklist_path, "VERIFIED:" + std::to_string(kAbi) + ":none");
+    }
+  }
+  if (result.vulkan_available && !result.vulkan_blacklisted) std::strncpy(result.active_backend, "vulkan", sizeof(result.active_backend) - 1);
+  copy_output(out, result); return 0;
 }
-extern "C" int linger_infer_load_model(LingerEngineHandle* h, const LingerLoadModelParams* p, LingerLoadModelResult* out, char* eb, size_t ec) {
-  if (!h || !p || !valid(p->struct_size, p->abi_version, sizeof(LingerLoadModelParams)) || !p->primary_path || !*p->primary_path) { err(eb, ec, "invalid model parameters"); return -1; }
-  std::lock_guard lock(h->mu); h->model_path=p->primary_path; h->mmproj_path=p->mmproj_path ? p->mmproj_path : ""; h->vision_resolution=p->vision_resolution ? p->vision_resolution : 512; h->vision_loaded=false; h->loaded=true; if (p->kv_cache_dir) h->kv_dir=p->kv_cache_dir;
-  if (p->accelerator == LINGER_ACCELERATOR_GPU_VULKAN) h->backend="vulkan"; else if (p->accelerator == LINGER_ACCELERATOR_CPU) h->backend="kleidiai-cpu"; else h->backend="auto";
-  if (out) { *out={}; out->struct_size=sizeof(*out); out->abi_version=kAbi; out->loaded=1; out->context_tokens=p->max_context_tokens ? p->max_context_tokens : h->max_context; out->cpu_threads=p->cpu_threads ? p->cpu_threads : h->cpu_threads; std::strncpy(out->backend,h->backend.c_str(),sizeof(out->backend)-1); }
+
+extern "C" int linger_infer_create(const LingerEngineConfig * input, LingerEngineHandle ** out, char * error, size_t error_cap) {
+  if (!out || !input || !input_ok(input->struct_size, input->abi_version, LINGER_INFER_ENGINE_CONFIG_MIN_SIZE)) { set_error(error, error_cap, "invalid engine config"); return -1; }
+  const auto cfg = copy_input(input); auto * handle = new (std::nothrow) LingerEngineHandle; if (!handle) { set_error(error, error_cap, "out of memory"); return -2; }
+  handle->max_context = cfg.max_context_tokens ? cfg.max_context_tokens : 4096; handle->cpu_threads = cfg.cpu_threads; handle->accelerator = cfg.accelerator; handle->kv = cfg.kv_cache_quant; if (cfg.kv_cache_dir) handle->kv_dir = cfg.kv_cache_dir; if (cfg.blacklist_path) handle->blacklist_path = cfg.blacklist_path;
+  if (!handle->cpu_threads) { LingerHardwareProbeResult probe{}; probe.struct_size = sizeof(probe); probe.abi_version = kAbi; linger_infer_probe_hardware(handle->blacklist_path.c_str(), &probe); handle->cpu_threads = probe.recommended_cpu_threads; }
+  *out = handle; return 0;
+}
+
+extern "C" int linger_infer_load_model(LingerEngineHandle * handle, const LingerLoadModelParams * input, LingerLoadModelResult * output, char * error, size_t error_cap) {
+  if (!handle || !input || !input_ok(input->struct_size, input->abi_version, LINGER_INFER_LOAD_MODEL_PARAMS_MIN_SIZE) || !input->primary_path || !*input->primary_path) { set_error(error, error_cap, "invalid model parameters"); return -1; }
+  if (output && !output_ok(output)) { set_error(error, error_cap, "invalid load result"); return -1; }
+  const auto params = copy_input(input); std::error_code ec; if (!fs::is_regular_file(params.primary_path, ec)) { set_error(error, error_cap, "model file does not exist"); return -2; }
+  std::unique_lock generation_lock(handle->generation_mu);
+  std::lock_guard lock(handle->state_mu); if (handle->destroying) { set_error(error, error_cap, "engine is destroying"); return -3; }
+#if defined(LINGER_WITH_LLAMA)
+  ensure_llama_backend(); if (handle->context) { llama_free(handle->context); handle->context = nullptr; } if (handle->model) { llama_model_free(handle->model); handle->model = nullptr; }
+  LingerHardwareProbeResult probe{}; probe.struct_size = sizeof(probe); probe.abi_version = kAbi; linger_infer_probe_hardware(handle->blacklist_path.c_str(), &probe);
+  const bool use_vulkan = params.accelerator == LINGER_ACCELERATOR_GPU_VULKAN || (params.accelerator == LINGER_ACCELERATOR_AUTO && probe.vulkan_available && !probe.vulkan_blacklisted);
+  auto model_params = llama_model_default_params(); model_params.n_gpu_layers = use_vulkan ? -1 : 0; model_params.load_mode = params.use_mmap != 0 ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
+  handle->model = llama_model_load_from_file(params.primary_path, model_params); if (!handle->model) { set_error(error, error_cap, "llama_model_load_from_file failed"); return -4; }
+  auto context_params = llama_context_default_params(); context_params.n_ctx = params.max_context_tokens ? params.max_context_tokens : handle->max_context; context_params.n_batch = std::min<uint32_t>(context_params.n_ctx, 512); context_params.n_threads = params.cpu_threads ? params.cpu_threads : handle->cpu_threads; context_params.n_threads_batch = context_params.n_threads; context_params.type_k = params.kv_cache_quant == LINGER_KV_F16 ? GGML_TYPE_F16 : (params.kv_cache_quant == LINGER_KV_Q4_0 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0); context_params.type_v = context_params.type_k; handle->context = llama_init_from_model(handle->model, context_params); if (!handle->context) { llama_model_free(handle->model); handle->model = nullptr; set_error(error, error_cap, "llama_init_from_model failed"); return -5; }
+  handle->backend = use_vulkan ? "vulkan" : "kleidiai-cpu";
+#else
+  handle->backend = "host-mock";
+#endif
+  handle->model_path = params.primary_path; handle->mmproj_path = params.mmproj_path ? params.mmproj_path : ""; handle->kv_dir = params.kv_cache_dir ? params.kv_cache_dir : handle->kv_dir; handle->max_context = params.max_context_tokens ? params.max_context_tokens : handle->max_context; handle->cpu_threads = params.cpu_threads ? params.cpu_threads : handle->cpu_threads; handle->kv = params.kv_cache_quant; handle->vision_resolution = params.vision_resolution ? params.vision_resolution : 512; handle->loaded = true; handle->vision_loaded = false;
+  if (output && output_ok(output)) { LingerLoadModelResult result{}; result.struct_size = sizeof(result); result.abi_version = kAbi; result.loaded = 1; result.context_tokens = handle->max_context; result.cpu_threads = handle->cpu_threads; std::strncpy(result.backend, handle->backend.c_str(), sizeof(result.backend) - 1); copy_output(output, result); } return 0;
+}
+
+#if defined(LINGER_WITH_LLAMA)
+static int decode_tokens(llama_context * context, const std::vector<llama_token> & tokens, uint32_t batch_size, std::atomic<bool> & destroying, std::atomic<uint64_t> & active, std::atomic<uint64_t> & cancelled) {
+  for (size_t offset = 0; offset < tokens.size(); offset += batch_size) {
+    const size_t count = std::min<size_t>(batch_size, tokens.size() - offset); llama_batch batch = llama_batch_init(static_cast<int32_t>(count), 0, 1);
+    for (size_t i = 0; i < count; ++i) { batch.token[i] = tokens[offset + i]; batch.pos[i] = static_cast<llama_pos>(offset + i); batch.n_seq_id[i] = 1; batch.seq_id[i][0] = 0; batch.logits[i] = (i + 1 == count); }
+    const int result = llama_decode(context, batch); llama_batch_free(batch); if (result != 0 || destroying.load() || cancelled.load() == active.load()) return result == 0 ? 2 : result;
+  }
   return 0;
 }
-extern "C" int linger_infer_generate_turn(LingerEngineHandle* h, const LingerGenerateRequest* r, LingerGenerateCallbacks cb, LingerInferenceMetrics* m, char* eb, size_t ec) {
-  if (!h || !r || !valid(r->struct_size, r->abi_version, sizeof(LingerGenerateRequest)) || !h->loaded) { err(eb, ec, "engine is not loaded"); return -1; }
-  float temperature = r->temperature;
-  const std::string family = r->model_family_hint ? r->model_family_hint : "";
-  if ((family.find("Qwen4") != std::string::npos || family.find("qwen4") != std::string::npos) && temperature <= 0.0f) temperature = 0.6f;
-  const uint64_t seq = ++h->request_seq; h->cancelled.store(0); auto start=std::chrono::steady_clock::now();
-  std::string prompt = r->formatted_prompt ? r->formatted_prompt : ""; if (!prompt.empty() && cb.on_text_chunk) cb.on_text_chunk(prompt.data(), prompt.size(), cb.user_data);
-  if (m) { *m={}; m->struct_size=sizeof(*m); m->abi_version=kAbi; m->ttft_ms=(uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count(); m->prompt_tokens=(uint32_t)std::count(prompt.begin(),prompt.end(),' ')+(!prompt.empty()); m->generated_tokens=0; std::strncpy(m->active_backend,h->backend.c_str(),sizeof(m->active_backend)-1); }
-  if (cb.on_hud_sample) { LingerHudSample s{}; s.struct_size=sizeof(s); s.abi_version=kAbi; s.phase=LINGER_HUD_COMPLETE; s.prompt_tokens=m ? m->prompt_tokens : 0; s.context_capacity_tokens=h->max_context; std::strncpy(s.active_backend_detail,h->backend.c_str(),sizeof(s.active_backend_detail)-1); cb.on_hud_sample(&s,cb.user_data); }
-  (void)seq; return 0;
+#endif
+
+extern "C" int linger_infer_generate_turn(LingerEngineHandle * handle, const LingerGenerateRequest * input, LingerGenerateCallbacks callbacks, LingerInferenceMetrics * metrics, char * error, size_t error_cap) {
+  if (!handle || !input || !input_ok(input->struct_size, input->abi_version, LINGER_INFER_GENERATE_REQUEST_MIN_SIZE)) { set_error(error, error_cap, "invalid generation request"); return -1; }
+  if (callbacks.struct_size && !input_ok(callbacks.struct_size, callbacks.abi_version, LINGER_INFER_CALLBACKS_MIN_SIZE)) { set_error(error, error_cap, "invalid generation callbacks"); return -1; }
+  if (metrics && !output_ok(metrics)) { set_error(error, error_cap, "invalid inference metrics"); return -1; }
+  const auto safe_callbacks = callbacks.struct_size ? copy_input(&callbacks) : LingerGenerateCallbacks{};
+  const auto request = copy_input(input);
+  if (request.image_count && !request.images) { set_error(error, error_cap, "image_count is nonzero but images is null"); return -1; } std::unique_lock generation_lock(handle->generation_mu); { std::unique_lock state_lock(handle->state_mu); if (handle->destroying || !handle->loaded) { set_error(error, error_cap, "engine is not loaded"); return -2; } ++handle->active_calls; }
+  const uint64_t seq = request.request_seq ? request.request_seq : (handle->active_request_seq.load() + 1); handle->active_request_seq.store(seq); handle->cancelled_request_seq.store(0); auto finish = [&] { std::unique_lock lock(handle->state_mu); handle->active_request_seq.store(0); if (handle->pending_trim_level) { handle->vision_loaded = false;
+#if defined(LINGER_WITH_LLAMA)
+    if (handle->mmproj) { mtmd_free(handle->mmproj); handle->mmproj = nullptr; }
+#endif
+    handle->pending_trim_level = 0; } if (--handle->active_calls == 0) handle->idle_cv.notify_all(); };
+  std::string prompt = request.formatted_prompt ? request.formatted_prompt : ""; if (prompt.empty()) for (size_t i = 0; i < request.message_count; ++i) { if (request.message_contents && request.message_contents[i]) { prompt += request.message_contents[i]; prompt.push_back('\n'); } }
+  const std::string family = request.model_family_hint ? request.model_family_hint : ""; const bool spark = family.find("spark2_5") != std::string::npos || family.find("Spark-X2.6-4B") != std::string::npos; const bool qwen = family.find("Qwen4") != std::string::npos || family.find("qwen4") != std::string::npos; float temperature = request.temperature; if (qwen && temperature <= 0.0f) temperature = request.thinking_effort == LINGER_THINKING_LOW ? 0.4f : 0.6f; if (temperature <= 0.0f) temperature = 0.6f; if (spark && request.thinking_effort == LINGER_THINKING_NONE) prompt = "<|enable_thinking|>false\n" + prompt;
+  const auto started = std::chrono::steady_clock::now(); uint32_t prompt_tokens = 0, generated_tokens = 0;
+#if defined(LINGER_WITH_LLAMA)
+  llama_context * context = nullptr; llama_model * model = nullptr; uint32_t context_capacity = 0; { std::lock_guard lock(handle->state_mu); context = handle->context; model = handle->model; context_capacity = handle->max_context; }
+  if (!context || !model) { finish(); set_error(error, error_cap, "model context is unavailable"); return -3; }
+  bool media_evaluated = false;
+  if (request.image_count) {
+    std::unique_lock lock(handle->state_mu);
+    if (handle->mmproj_path.empty()) { lock.unlock(); finish(); set_error(error, error_cap, "image input requires mmproj_path"); return -6; }
+    uint32_t requested_resolution = handle->vision_resolution;
+    for (size_t i = 0; i < request.image_count; ++i) if (request.images[i].max_edge == 256 || request.images[i].max_edge == 512 || request.images[i].max_edge == 1024) requested_resolution = request.images[i].max_edge;
+    if (!handle->mmproj) { auto vision_params = mtmd_context_params_default(); vision_params.n_threads = static_cast<int32_t>(handle->cpu_threads); vision_params.image_min_tokens = static_cast<int>(requested_resolution); vision_params.image_max_tokens = static_cast<int>(requested_resolution) * 4; handle->mmproj = mtmd_init_from_file(handle->mmproj_path.c_str(), handle->model, vision_params); if (!handle->mmproj) { lock.unlock(); finish(); set_error(error, error_cap, "mtmd_init_from_file failed"); return -7; } handle->vision_resolution = requested_resolution; handle->vision_loaded = true; }
+    mtmd_helper_init_opt image_options = mtmd_helper_init_opt_default();
+    std::vector<mtmd_helper_bitmap_wrapper> wrappers; wrappers.reserve(request.image_count);
+    std::vector<const mtmd_bitmap *> bitmaps; bitmaps.reserve(request.image_count);
+    for (size_t i = 0; i < request.image_count; ++i) {
+      const auto & image = request.images[i];
+      if (!image.path || !fs::is_regular_file(image.path)) { lock.unlock(); finish(); set_error(error, error_cap, "image file does not exist"); return -8; }
+      auto wrapper = mtmd_helper_bitmap_init_from_file(handle->mmproj, image.path, false, image_options);
+      if (!wrapper.bitmap) { lock.unlock(); finish(); set_error(error, error_cap, "mtmd image decode failed"); return -9; }
+      wrappers.push_back(wrapper); bitmaps.push_back(wrapper.bitmap);
+    }
+    std::string vision_prompt = prompt;
+    const char * marker = mtmd_get_marker(handle->mmproj);
+    if (marker && vision_prompt.find(marker) == std::string::npos) { vision_prompt.append("\n"); vision_prompt.append(marker); }
+    mtmd_input_text text_input{vision_prompt.c_str(), vision_prompt.size(), true, false};
+    mtmd_input_chunks * chunks = mtmd_input_chunks_init();
+    const int tokenize_result = mtmd_tokenize(handle->mmproj, chunks, &text_input, bitmaps.data(), bitmaps.size());
+    llama_pos new_n_past = 0;
+    if (tokenize_result != 0 || mtmd_helper_eval_chunks(handle->mmproj, context, chunks, 0, 0, 512, true, &new_n_past) != 0) {
+      mtmd_input_chunks_free(chunks); for (auto & wrapper : wrappers) { mtmd_bitmap_free(wrapper.bitmap); if (wrapper.video_ctx) mtmd_helper_video_free(wrapper.video_ctx); }
+      lock.unlock(); finish(); set_error(error, error_cap, "mtmd visual evaluation failed"); return -10;
+    }
+    prompt_tokens = static_cast<uint32_t>(mtmd_helper_get_n_tokens(chunks));
+    mtmd_input_chunks_free(chunks); for (auto & wrapper : wrappers) { mtmd_bitmap_free(wrapper.bitmap); if (wrapper.video_ctx) mtmd_helper_video_free(wrapper.video_ctx); }
+    media_evaluated = true;
+  }
+  const llama_vocab * vocab = llama_model_get_vocab(model); std::vector<llama_token> tokens(std::max<int32_t>(256, static_cast<int32_t>(prompt.size() / 2 + 16))); int32_t token_count = llama_tokenize(vocab, prompt.data(), static_cast<int32_t>(prompt.size()), tokens.data(), static_cast<int32_t>(tokens.size()), true, false); if (token_count < 0) { tokens.resize(static_cast<size_t>(-token_count)); token_count = llama_tokenize(vocab, prompt.data(), static_cast<int32_t>(prompt.size()), tokens.data(), token_count, true, false); } if (token_count <= 0) { finish(); set_error(error, error_cap, "llama_tokenize failed"); return -4; } tokens.resize(static_cast<size_t>(token_count)); if (!media_evaluated) prompt_tokens = static_cast<uint32_t>(tokens.size());
+  const std::string snapshot_hash = handle->model_path + ":" + std::to_string(context_capacity) + ":" + prompt;
+  const std::string snapshot_relative = "session-" + std::to_string(request.session_id) + ".kv";
+  std::string snapshot_payload;
+  bool restored_snapshot = false;
+  if (!handle->kv_dir.empty()) {
+    restored_snapshot = linger::internal::read_kv_snapshot(handle->kv_dir, snapshot_relative, snapshot_hash,
+      context_capacity, static_cast<uint32_t>(handle->kv), snapshot_payload) &&
+      !snapshot_payload.empty() && llama_state_seq_set_data(context,
+        reinterpret_cast<const uint8_t *>(snapshot_payload.data()), snapshot_payload.size(), 0) > 0;
+  }
+  const uint64_t prefill_start = static_cast<uint64_t>(llama_time_us());
+  if (!media_evaluated && !restored_snapshot && decode_tokens(context, tokens, 512, handle->destroying, handle->active_request_seq, handle->cancelled_request_seq) != 0) { finish(); set_error(error, error_cap, "llama_decode prefill failed or cancelled"); return -5; }
+  const uint64_t ttft = static_cast<uint64_t>(llama_time_us()) - prefill_start;
+  if (!media_evaluated && !restored_snapshot && !handle->kv_dir.empty()) {
+    const size_t state_size = llama_state_seq_get_size(context, 0);
+    if (state_size > 0) {
+      std::string state(state_size, '\0');
+      const size_t copied = llama_state_seq_get_data(context, reinterpret_cast<uint8_t *>(state.data()), state.size(), 0);
+      if (copied > 0) {
+        state.resize(copied);
+        linger::internal::write_kv_snapshot(handle->kv_dir, snapshot_relative, snapshot_hash,
+          context_capacity, static_cast<uint32_t>(handle->kv), state);
+      }
+    }
+  }
+  auto sampler = llama_sampler_chain_init(llama_sampler_chain_default_params()); llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40)); if (request.top_p > 0.0f && request.top_p < 1.0f) llama_sampler_chain_add(sampler, llama_sampler_init_top_p(request.top_p, 1)); llama_sampler_chain_add(sampler, llama_sampler_init_temp(temperature)); llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED)); linger::internal::ThinkStreamFilter filter([&](std::string_view chunk, bool thought) { if (thought) { if (safe_callbacks.on_thought_chunk) safe_callbacks.on_thought_chunk(chunk.data(), chunk.size(), safe_callbacks.user_data); } else if (safe_callbacks.on_text_chunk) safe_callbacks.on_text_chunk(chunk.data(), chunk.size(), safe_callbacks.user_data); });
+  const uint64_t decode_start = static_cast<uint64_t>(llama_time_us()); llama_token previous = tokens.back(); for (uint32_t i = 0; i < (request.max_tokens ? request.max_tokens : 128); ++i) { if (handle->destroying || handle->cancelled_request_seq.load() == seq) break; llama_batch batch = llama_batch_init(1, 0, 1); batch.token[0] = previous; batch.pos[0] = static_cast<llama_pos>(tokens.size() + i); batch.n_seq_id[0] = 1; batch.seq_id[0][0] = 0; batch.logits[0] = 1; if (llama_decode(context, batch) != 0) { llama_batch_free(batch); break; } llama_batch_free(batch); const llama_token next = llama_sampler_sample(sampler, context, -1); llama_sampler_accept(sampler, next); if (llama_vocab_is_eog(vocab, next)) break; char piece[512]; const int32_t piece_size = llama_token_to_piece(vocab, next, piece, sizeof(piece), 0, false); if (piece_size > 0) filter.feed(std::string_view(piece, static_cast<size_t>(piece_size))); previous = next; ++generated_tokens;
+    if (safe_callbacks.on_hud_sample && (i % 8 == 0)) { LingerHudSample sample{}; sample.struct_size = sizeof(sample); sample.abi_version = kAbi; sample.phase = LINGER_HUD_DECODE; sample.ttft_ms = (static_cast<uint64_t>(llama_time_us()) - prefill_start) / 1000; sample.prompt_tokens = prompt_tokens; sample.generated_tokens = generated_tokens; sample.context_capacity_tokens = context_capacity; sample.rss_mb = rss_mb(); std::string sample_backend; { std::lock_guard backend_lock(handle->state_mu); sample_backend = handle->backend; } std::strncpy(sample.active_backend_detail, sample_backend.c_str(), sizeof(sample.active_backend_detail) - 1); safe_callbacks.on_hud_sample(&sample, safe_callbacks.user_data); }
+  }
+  filter.finish(); llama_sampler_free(sampler); const uint64_t decode_us = static_cast<uint64_t>(llama_time_us()) - decode_start;
+#else
+  if (!fs::is_regular_file(handle->model_path)) { finish(); set_error(error, error_cap, "model file does not exist"); return -3; }
+  const uint64_t ttft = 0; prompt_tokens = static_cast<uint32_t>(std::count(prompt.begin(), prompt.end(), ' ') + (!prompt.empty())); const uint64_t decode_us = 1; if (!prompt.empty() && safe_callbacks.on_text_chunk) safe_callbacks.on_text_chunk(prompt.data(), prompt.size(), safe_callbacks.user_data);
+#endif
+  if (metrics && output_ok(metrics)) { LingerInferenceMetrics result{}; result.struct_size = sizeof(result); result.abi_version = kAbi; result.ttft_ms =
+#if defined(LINGER_WITH_LLAMA)
+    ttft / 1000;
+#else
+    0;
+#endif
+    result.prefill_tok_per_sec = result.ttft_ms ? static_cast<float>(prompt_tokens) * 1000.0f / result.ttft_ms : 0.0f; result.decode_tok_per_sec =
+#if defined(LINGER_WITH_LLAMA)
+    decode_us ? static_cast<float>(generated_tokens) * 1000000.0f / decode_us : 0.0f;
+#else
+    0.0f;
+#endif
+    result.prompt_tokens = prompt_tokens; result.generated_tokens = generated_tokens; result.peak_rss_mb = rss_mb(); result.peak_pss_mb = result.peak_rss_mb; std::string backend; { std::lock_guard lock(handle->state_mu); backend = handle->backend; } std::strncpy(result.active_backend, backend.c_str(), sizeof(result.active_backend) - 1); result.thermal_status = 0; copy_output(metrics, result); }
+  if (safe_callbacks.on_hud_sample) { LingerHudSample hud{}; hud.struct_size = sizeof(hud); hud.abi_version = kAbi; hud.phase = LINGER_HUD_COMPLETE; hud.ttft_ms =
+#if defined(LINGER_WITH_LLAMA)
+    ttft / 1000;
+#else
+    0;
+#endif
+    hud.prefill_tok_per_sec = hud.ttft_ms ? static_cast<float>(prompt_tokens) * 1000.0f / hud.ttft_ms : 0.0f; hud.decode_tok_per_sec = decode_us ? static_cast<float>(generated_tokens) * 1000000.0f / decode_us : 0.0f; hud.prompt_tokens = prompt_tokens; hud.generated_tokens = generated_tokens; hud.context_capacity_tokens = handle->max_context; hud.rss_mb = rss_mb(); std::string hud_backend; { std::lock_guard backend_lock(handle->state_mu); hud_backend = handle->backend; } std::strncpy(hud.active_backend_detail, hud_backend.c_str(), sizeof(hud.active_backend_detail) - 1); safe_callbacks.on_hud_sample(&hud, safe_callbacks.user_data); }
+  finish(); return 0;
 }
-extern "C" int linger_infer_cancel(LingerEngineHandle* h, uint64_t request_seq) { if (!h) return -1; h->cancelled.store(request_seq); return 0; }
-extern "C" int linger_infer_set_vision_resolution(LingerEngineHandle* h, int32_t edge) { if (!h || (edge!=256 && edge!=512 && edge!=1024)) return -1; std::lock_guard lock(h->mu); h->vision_resolution=(uint32_t)edge; return 0; }
-extern "C" int linger_infer_trim_memory(LingerEngineHandle* h, int32_t level) { if (!h) return -1; std::lock_guard lock(h->mu); if (level >= 10) h->vision_loaded=false; return 0; }
-extern "C" void linger_infer_unload(LingerEngineHandle* h) { if (!h) return; std::lock_guard lock(h->mu); h->loaded=false; h->vision_loaded=false; h->model_path.clear(); h->mmproj_path.clear(); }
-extern "C" void linger_infer_destroy(LingerEngineHandle* h) { delete h; }
+
+extern "C" int linger_infer_cancel(LingerEngineHandle * handle, uint64_t request_seq) { if (!handle) return -1; const auto active = handle->active_request_seq.load(); if (request_seq == 0) request_seq = active; if (!request_seq || (active && request_seq != active)) return 0; uint64_t expected = 0; handle->cancelled_request_seq.compare_exchange_strong(expected, request_seq); return 0; }
+extern "C" int linger_infer_set_vision_resolution(LingerEngineHandle * handle, int32_t edge) { if (!handle || (edge != 256 && edge != 512 && edge != 1024)) return -1; std::lock_guard lock(handle->state_mu); handle->vision_resolution = static_cast<uint32_t>(edge); return 0; }
+extern "C" int linger_infer_trim_memory(LingerEngineHandle * handle, int32_t level) { if (!handle) return -1; std::lock_guard lock(handle->state_mu); if (handle->active_calls) handle->pending_trim_level = std::max(handle->pending_trim_level, static_cast<uint32_t>(level)); else { handle->vision_loaded = false;
+#if defined(LINGER_WITH_LLAMA)
+    if (handle->mmproj) { mtmd_free(handle->mmproj); handle->mmproj = nullptr; }
+#endif
+  } return 0; }
+extern "C" void linger_infer_unload(LingerEngineHandle * handle) { if (!handle) return; std::unique_lock generation_lock(handle->generation_mu); std::lock_guard lock(handle->state_mu); handle->loaded = false; handle->vision_loaded = false;
+#if defined(LINGER_WITH_LLAMA)
+  if (handle->mmproj) { mtmd_free(handle->mmproj); handle->mmproj = nullptr; } if (handle->context) { llama_free(handle->context); handle->context = nullptr; } if (handle->model) { llama_model_free(handle->model); handle->model = nullptr; }
+#endif
+  handle->model_path.clear(); handle->mmproj_path.clear(); }
+extern "C" void linger_infer_destroy(LingerEngineHandle * handle) { if (!handle) return;
+  // Publish destruction and cancellation before waiting on the generation mutex so
+  // an in-flight decode observes it immediately instead of running to max_tokens.
+  { std::lock_guard lock(handle->state_mu); handle->destroying = true; handle->cancelled_request_seq.store(handle->active_request_seq.load()); }
+  std::unique_lock generation_lock(handle->generation_mu);
+  std::unique_lock lock(handle->state_mu); handle->idle_cv.wait(lock, [&] { return handle->active_calls == 0; });
+#if defined(LINGER_WITH_LLAMA)
+  if (handle->mmproj) { mtmd_free(handle->mmproj); handle->mmproj = nullptr; } if (handle->context) { llama_free(handle->context); handle->context = nullptr; } if (handle->model) { llama_model_free(handle->model); handle->model = nullptr; }
+#endif
+  delete handle; }

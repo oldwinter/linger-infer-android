@@ -9,7 +9,9 @@ extern "C" {
 #endif
 
 #define LINGER_INFER_ABI_VERSION 1u
+#ifndef LINGER_INFER_ENGINE_VERSION
 #define LINGER_INFER_ENGINE_VERSION "0.1.0"
+#endif
 
 typedef struct LingerEngineHandle LingerEngineHandle;
 
@@ -67,6 +69,7 @@ typedef struct LingerLoadModelResult {
 typedef struct LingerImageAttachment { const char* path; const char* mime; uint32_t max_edge; } LingerImageAttachment;
 typedef struct LingerGenerateRequest {
   uint32_t struct_size, abi_version;
+  uint64_t request_seq;
   uint64_t session_id;
   const char* formatted_prompt;
   const char* const* message_roles;
@@ -111,6 +114,18 @@ typedef struct LingerGenerateCallbacks {
   LingerHudCallback on_hud_sample;
   void* user_data;
 } LingerGenerateCallbacks;
+
+
+/* The v1 minimum is the complete v1 prefix. Future fields may be appended and
+ * callers may pass a larger struct_size without breaking older engines. */
+#define LINGER_INFER_HARDWARE_PROBE_RESULT_MIN_SIZE ((uint32_t)sizeof(LingerHardwareProbeResult))
+#define LINGER_INFER_ENGINE_CONFIG_MIN_SIZE ((uint32_t)sizeof(LingerEngineConfig))
+#define LINGER_INFER_LOAD_MODEL_PARAMS_MIN_SIZE ((uint32_t)sizeof(LingerLoadModelParams))
+#define LINGER_INFER_LOAD_MODEL_RESULT_MIN_SIZE ((uint32_t)sizeof(LingerLoadModelResult))
+#define LINGER_INFER_GENERATE_REQUEST_MIN_SIZE ((uint32_t)sizeof(LingerGenerateRequest))
+#define LINGER_INFER_HUD_SAMPLE_MIN_SIZE ((uint32_t)sizeof(LingerHudSample))
+#define LINGER_INFER_METRICS_MIN_SIZE ((uint32_t)sizeof(LingerInferenceMetrics))
+#define LINGER_INFER_CALLBACKS_MIN_SIZE ((uint32_t)sizeof(LingerGenerateCallbacks))
 
 uint32_t linger_infer_abi_version(void);
 const char* linger_infer_engine_version(void);

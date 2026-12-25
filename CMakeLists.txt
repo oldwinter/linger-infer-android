@@ -23,9 +23,19 @@ set(Vulkan_INCLUDE_DIR "${LINGER_VULKAN_HEADERS_DIR}/include" CACHE PATH "Vulkan
 set(Vulkan_INCLUDE_DIRS "${LINGER_VULKAN_HEADERS_DIR}/include" CACHE PATH "Vulkan header directories" FORCE)
 include_directories(SYSTEM "${Vulkan_INCLUDE_DIR}")
 if(ANDROID)
+  # NDK sysroots keep the Vulkan loader under an API-level directory. Prefer
+  # the requested android-29 ABI, with the parent directory as a compatibility
+  # fallback for older NDK layouts.
+  if(DEFINED ANDROID_PLATFORM_LEVEL)
+    set(_linger_android_api "${ANDROID_PLATFORM_LEVEL}")
+  else()
+    string(REGEX REPLACE "^android-" "" _linger_android_api "${ANDROID_PLATFORM}")
+  endif()
   find_library(LINGER_ANDROID_VULKAN_LIBRARY
     NAMES vulkan
-    PATHS "${CMAKE_SYSROOT}/usr/lib/aarch64-linux-android"
+    PATHS
+      "${CMAKE_SYSROOT}/usr/lib/aarch64-linux-android/${_linger_android_api}"
+      "${CMAKE_SYSROOT}/usr/lib/aarch64-linux-android"
     NO_DEFAULT_PATH)
   if(LINGER_ANDROID_VULKAN_LIBRARY)
     set(Vulkan_LIBRARY "${LINGER_ANDROID_VULKAN_LIBRARY}" CACHE FILEPATH "Android NDK Vulkan loader" FORCE)
@@ -65,6 +75,10 @@ if(GGML_VULKAN)
 endif()
 if(LINGER_ENABLE_LLAMA)
   target_compile_definitions(linger_infer PRIVATE LINGER_WITH_LLAMA=1)
+  target_include_directories(linger_infer PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/ggml/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/tools/mtmd)
   target_link_libraries(linger_infer PRIVATE llama mtmd)
 endif()
 if(ANDROID)
@@ -82,6 +96,9 @@ endif()
 
 add_executable(linger-infer-bench tools/linger-infer-bench.cpp)
 target_link_libraries(linger-infer-bench PRIVATE linger_infer)
+if(ANDROID OR UNIX)
+  set_target_properties(linger-infer-bench PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+endif()
 if(ANDROID)
   target_link_options(linger-infer-bench PRIVATE -Wl,-z,max-page-size=16384)
 endif()
@@ -89,7 +106,7 @@ endif()
 include(CTest)
 if(BUILD_TESTING)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
-  add_executable(linger_infer_tests tests/test_engine.cpp src/prompt_utils.cpp)
+  add_executable(linger_infer_tests tests/test_engine.cpp)
   target_include_directories(linger_infer_tests PRIVATE include src)
   target_link_libraries(linger_infer_tests PRIVATE linger_infer)
   add_test(NAME linger_infer_tests COMMAND linger_infer_tests)

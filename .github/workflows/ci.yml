@@ -88,7 +88,9 @@ jobs:
           test -x "$llvm_readelf"
           mapfile -t libraries < <(find build-android -type f -name '*.so' -print | sort)
           test "${#libraries[@]}" -gt 0
-          for so in "${libraries[@]}"; do
+          artifacts=("${libraries[@]}")
+          test -f build-android/linger-infer-bench && artifacts+=(build-android/linger-infer-bench)
+          for so in "${artifacts[@]}"; do
             echo "===== $so program headers ====="
             "$llvm_readelf" -lW "$so" | awk '/LOAD/{print}'
             echo "===== $so dynamic dependencies ====="

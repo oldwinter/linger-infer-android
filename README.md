@@ -23,3 +23,8 @@ submodule while Vulkan linking remains against the API-29 NDK `libvulkan.so`.
 Android builds keep `GGML_OPENMP=OFF` so the native pthread thread pool avoids a
 runtime `libomp.so` dependency. See
 [ABI and JNI](docs/ABI_AND_JNI.md) for integration details.
+
+The release manifest declares `min_android_api: 29` (Android 10+). A host app
+whose own `minSdk` is 26 must check `Build.VERSION.SDK_INT >=
+Build.VERSION_CODES.Q` before calling `System.loadLibrary("linger_infer_jni")`,
+and should gracefully skip native inference on API 26 through 28.
