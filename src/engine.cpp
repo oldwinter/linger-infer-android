@@ -167,11 +167,67 @@ extern "C" int linger_infer_load_model(LingerEngineHandle * handle, const Linger
 }
 
 #if defined(LINGER_WITH_LLAMA)
-static int decode_tokens(llama_context * context, const std::vector<llama_token> & tokens, uint32_t batch_size, std::atomic<bool> & destroying, std::atomic<uint64_t> & active, std::atomic<uint64_t> & cancelled) {
+static bool generation_cancelled(const std::atomic<bool> & destroying,
+                                 const std::atomic<uint64_t> & active,
+                                 const std::atomic<uint64_t> & cancelled) {
+  const uint64_t cancelled_seq = cancelled.load();
+  return destroying.load() || (cancelled_seq != 0 && cancelled_seq == active.load());
+}
+
+static int decode_tokens(llama_context * context,
+                         const std::vector<llama_token> & tokens,
+                         uint32_t batch_size,
+                         const std::atomic<bool> & destroying,
+                         const std::atomic<uint64_t> & active,
+                         const std::atomic<uint64_t> & cancelled) {
   for (size_t offset = 0; offset < tokens.size(); offset += batch_size) {
-    const size_t count = std::min<size_t>(batch_size, tokens.size() - offset); llama_batch batch = llama_batch_init(static_cast<int32_t>(count), 0, 1);
-    for (size_t i = 0; i < count; ++i) { batch.token[i] = tokens[offset + i]; batch.pos[i] = static_cast<llama_pos>(offset + i); batch.n_seq_id[i] = 1; batch.seq_id[i][0] = 0; batch.logits[i] = (i + 1 == count); }
-    const int result = llama_decode(context, batch); llama_batch_free(batch); if (result != 0 || destroying.load() || cancelled.load() == active.load()) return result == 0 ? 2 : result;
+    const size_t count = std::min<size_t>(batch_size, tokens.size() - offset);
+    llama_batch_ext * batch = llama_batch_ext_init(context);
+    if (batch == nullptr) {
+      return -1;
+    }
+    bool configured = true;
+    for (size_t index = 0; index < count; ++index) {
+      const int32_t batch_index = llama_batch_ext_add_token(batch, 0, tokens[offset + index]);
+      const llama_pos position = static_cast<llama_pos>(offset + index);
+      configured = batch_index >= 0 &&
+          llama_batch_ext_set_pos(batch, batch_index, &position) &&
+          llama_batch_ext_set_output_logits(batch, batch_index, index + 1 == count);
+      if (!configured) {
+        break;
+      }
+    }
+    const int result = configured
+        ? llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch)
+        : -1;
+    llama_batch_ext_free(batch);
+    if (result != 0 || generation_cancelled(destroying, active, cancelled)) {
+      return result == 0 ? 2 : result;
+    }
+  }
+  return 0;
+}
+
+static int decode_one(llama_context * context,
+                      llama_token token,
+                      llama_pos position,
+                      const std::atomic<bool> & destroying,
+                      const std::atomic<uint64_t> & active,
+                      const std::atomic<uint64_t> & cancelled) {
+  llama_batch_ext * batch = llama_batch_ext_init(context);
+  if (batch == nullptr) {
+    return -1;
+  }
+  const int32_t batch_index = llama_batch_ext_add_token(batch, 0, token);
+  const bool configured = batch_index >= 0 &&
+      llama_batch_ext_set_pos(batch, batch_index, &position) &&
+      llama_batch_ext_set_output_logits(batch, batch_index, true);
+  const int result = configured
+      ? llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch)
+      : -1;
+  llama_batch_ext_free(batch);
+  if (result != 0 || generation_cancelled(destroying, active, cancelled)) {
+    return result == 0 ? 2 : result;
   }
   return 0;
 }
@@ -254,8 +310,53 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle * handle, const Lin
     }
   }
   auto sampler = llama_sampler_chain_init(llama_sampler_chain_default_params()); llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40)); if (request.top_p > 0.0f && request.top_p < 1.0f) llama_sampler_chain_add(sampler, llama_sampler_init_top_p(request.top_p, 1)); llama_sampler_chain_add(sampler, llama_sampler_init_temp(temperature)); llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED)); linger::internal::ThinkStreamFilter filter([&](std::string_view chunk, bool thought) { if (thought) { if (safe_callbacks.on_thought_chunk) safe_callbacks.on_thought_chunk(chunk.data(), chunk.size(), safe_callbacks.user_data); } else if (safe_callbacks.on_text_chunk) safe_callbacks.on_text_chunk(chunk.data(), chunk.size(), safe_callbacks.user_data); });
-  const uint64_t decode_start = static_cast<uint64_t>(llama_time_us()); llama_token previous = tokens.back(); for (uint32_t i = 0; i < (request.max_tokens ? request.max_tokens : 128); ++i) { if (handle->destroying || handle->cancelled_request_seq.load() == seq) break; llama_batch batch = llama_batch_init(1, 0, 1); batch.token[0] = previous; batch.pos[0] = static_cast<llama_pos>(tokens.size() + i); batch.n_seq_id[0] = 1; batch.seq_id[0][0] = 0; batch.logits[0] = 1; if (llama_decode(context, batch) != 0) { llama_batch_free(batch); break; } llama_batch_free(batch); const llama_token next = llama_sampler_sample(sampler, context, -1); llama_sampler_accept(sampler, next); if (llama_vocab_is_eog(vocab, next)) break; char piece[512]; const int32_t piece_size = llama_token_to_piece(vocab, next, piece, sizeof(piece), 0, false); if (piece_size > 0) filter.feed(std::string_view(piece, static_cast<size_t>(piece_size))); previous = next; ++generated_tokens;
-    if (safe_callbacks.on_hud_sample && (i % 8 == 0)) { LingerHudSample sample{}; sample.struct_size = sizeof(sample); sample.abi_version = kAbi; sample.phase = LINGER_HUD_DECODE; sample.ttft_ms = (static_cast<uint64_t>(llama_time_us()) - prefill_start) / 1000; sample.prompt_tokens = prompt_tokens; sample.generated_tokens = generated_tokens; sample.context_capacity_tokens = context_capacity; sample.rss_mb = rss_mb(); std::string sample_backend; { std::lock_guard backend_lock(handle->state_mu); sample_backend = handle->backend; } std::strncpy(sample.active_backend_detail, sample_backend.c_str(), sizeof(sample.active_backend_detail) - 1); safe_callbacks.on_hud_sample(&sample, safe_callbacks.user_data); }
+  const uint32_t generation_limit = request.max_tokens ? request.max_tokens : 128;
+  const uint64_t decode_start = static_cast<uint64_t>(llama_time_us());
+  llama_token previous = llama_sampler_sample(sampler, context, -1);
+  llama_sampler_accept(sampler, previous);
+  uint32_t next_position = static_cast<uint32_t>(tokens.size());
+  for (uint32_t i = 0; i < generation_limit; ++i) {
+    if (handle->destroying || handle->cancelled_request_seq.load() == seq ||
+        llama_vocab_is_eog(vocab, previous)) {
+      break;
+    }
+    char piece[512];
+    const int32_t piece_size = llama_token_to_piece(vocab, previous, piece,
+                                                     sizeof(piece), 0, false);
+    if (piece_size > 0) {
+      filter.feed(std::string_view(piece, static_cast<size_t>(piece_size)));
+    }
+    ++generated_tokens;
+    if (safe_callbacks.on_hud_sample && (i % 8 == 0)) {
+      LingerHudSample sample{};
+      sample.struct_size = sizeof(sample);
+      sample.abi_version = kAbi;
+      sample.phase = LINGER_HUD_DECODE;
+      sample.ttft_ms = (static_cast<uint64_t>(llama_time_us()) - prefill_start) / 1000;
+      sample.prompt_tokens = prompt_tokens;
+      sample.generated_tokens = generated_tokens;
+      sample.context_capacity_tokens = context_capacity;
+      sample.rss_mb = rss_mb();
+      std::string sample_backend;
+      {
+        std::lock_guard backend_lock(handle->state_mu);
+        sample_backend = handle->backend;
+      }
+      std::strncpy(sample.active_backend_detail, sample_backend.c_str(),
+                   sizeof(sample.active_backend_detail) - 1);
+      safe_callbacks.on_hud_sample(&sample, safe_callbacks.user_data);
+    }
+    if (generated_tokens >= generation_limit) {
+      break;
+    }
+    if (decode_one(context, previous, static_cast<llama_pos>(next_position),
+                   handle->destroying, handle->active_request_seq,
+                   handle->cancelled_request_seq) != 0) {
+      break;
+    }
+    ++next_position;
+    previous = llama_sampler_sample(sampler, context, -1);
+    llama_sampler_accept(sampler, previous);
   }
   filter.finish(); llama_sampler_free(sampler); const uint64_t decode_us = static_cast<uint64_t>(llama_time_us()) - decode_start;
 #else
