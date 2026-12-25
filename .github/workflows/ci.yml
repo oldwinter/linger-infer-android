@@ -23,14 +23,43 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {submodules: recursive}
-      - uses: android-actions/setup-android@v3
       - name: Install NDK and CMake
-        run: sudo apt-get update && sudo apt-get install -y glslc && sdkmanager 'ndk;27.2.12479018' 'cmake;3.22.1' 'build-tools;35.0.0'
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          echo "ANDROID_HOME=$sdk" >>"$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >>"$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
+          echo "$sdk/cmdline-tools/latest/bin" >>"$GITHUB_PATH"
+          echo "$sdk/platform-tools" >>"$GITHUB_PATH"
+          missing=()
+          [ -d "$sdk/ndk/27.2.12479018" ] || missing+=("ndk;27.2.12479018")
+          [ -d "$sdk/cmake/3.22.1" ] || missing+=("cmake;3.22.1")
+          [ -d "$sdk/build-tools/35.0.0" ] || missing+=("build-tools;35.0.0")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            yes | "$sdkmanager" --licenses >/dev/null || true
+            "$sdkmanager" "${missing[@]}"
+          fi
+          glslc="$sdk/ndk/27.2.12479018/shader-tools/linux-x86_64/glslc"
+          if [ ! -x "$glslc" ]; then
+            glslc="$(command -v glslc || true)"
+          fi
+          if [ -z "$glslc" ]; then
+            sudo apt-get update
+            sudo apt-get install -y glslc || sudo apt-get install -y shaderc
+            glslc="$(command -v glslc)"
+          fi
+          echo "$(dirname "$glslc")" >>"$GITHUB_PATH"
+          "$glslc" --version
       - name: Configure arm64-v8a
         run: >-
           cmake -S . -B build-android -G Ninja
           -DCMAKE_BUILD_TYPE=Release -DANDROID_ABI=arm64-v8a
-          -DANDROID_PLATFORM=android-26 -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake"
+          -DANDROID_PLATFORM=android-26 -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
           -DCMAKE_MAKE_PROGRAM="$ANDROID_SDK_ROOT/cmake/3.22.1/bin/ninja"
           -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON -DLINGER_ENABLE_LLAMA=ON
       - name: Build arm64-v8a
