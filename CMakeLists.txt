@@ -11,7 +11,7 @@ set(LINGER_LLAMA_CPP_COMMIT "0376b39f91ade6d482b3a863771cb18114c6fa9e" CACHE STR
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/CMakeLists.txt")
   message(FATAL_ERROR "Pinned llama.cpp submodule is missing. Clone with --recursive.")
 endif()
-set(ANDROID_PLATFORM android-26 CACHE STRING "Minimum Android API")
+set(ANDROID_PLATFORM android-29 CACHE STRING "Minimum Android API (Vulkan 1.1 symbols)")
 set(ANDROID_ABI arm64-v8a CACHE STRING "Android ABI")
 set(LINGER_VULKAN_HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Vulkan-Headers" CACHE PATH "Pinned Khronos Vulkan-Headers checkout")
 if(NOT EXISTS "${LINGER_VULKAN_HEADERS_DIR}/include/vulkan/vulkan.hpp")
@@ -43,6 +43,9 @@ if(LINGER_ENABLE_LLAMA AND NOT Vulkan_GLSLC_EXECUTABLE)
 endif()
 if(LINGER_ENABLE_LLAMA)
   set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+  # Android uses ggml's pthread thread pool. OpenMP would add a dynamic libomp
+  # DT_NEEDED dependency and compete with the Prime/Big affinity selector.
+  set(GGML_OPENMP OFF CACHE BOOL "Disable OpenMP for Android" FORCE)
   set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
   set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
   set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
