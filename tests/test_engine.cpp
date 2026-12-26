@@ -6,9 +6,15 @@
 #include "flash_moe/gguf_reader.h"
 #include "flash_moe/les_scheduler.h"
 #include "flash_moe/sha256.h"
+#include "hexagon/htp_runtime.h"
+#include "linger_infer.h"
 #include "linger_infer_capi.h"
 #include "prompt_utils.h"
 #include "speculative/speculative_decoder.h"
+
+#if defined(LINGER_WITH_LLAMA)
+#include "ggml.h"
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -38,8 +44,37 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Exact v0.1.0 ABI binary structs used to verify strict binary prefix
-// backwards compatibility from v1 callers against the v0.2.0 engine.
+// Exact v0.1.0 / v0.2.0 ABI binary structs used to verify strict binary prefix
+// backwards compatibility from v1 & v2 callers against the v0.3.0 engine.
+struct LingerHardwareProbeResultV1 {
+  uint32_t struct_size, abi_version;
+  uint8_t has_sme2, has_i8mm, has_dotprod, has_bf16;
+  uint8_t vulkan_available, vulkan_blacklisted;
+  uint32_t prime_core_count, big_core_count, recommended_cpu_threads;
+  uint32_t vulkan_driver_version;
+  char cpu_isa[128];
+  char vulkan_device_name[128];
+  char active_backend[32];
+};
+
+struct LingerEngineConfigV1 {
+  uint32_t struct_size, abi_version;
+  const char *kv_cache_dir;
+  const char *blacklist_path;
+  uint32_t max_context_tokens, cpu_threads;
+  LingerAccelerator accelerator;
+  LingerKvCacheQuant kv_cache_quant;
+  uint32_t flash_moe_ram_budget_mb;
+  uint8_t use_mmap;
+};
+
+struct LingerLoadModelResultV1 {
+  uint32_t struct_size, abi_version;
+  uint8_t loaded, vision_loaded;
+  uint32_t context_tokens, cpu_threads;
+  char backend[32];
+};
+
 struct LingerLoadModelParamsV1 {
   uint32_t struct_size, abi_version;
   const char *primary_path;
@@ -79,6 +114,15 @@ struct LingerInferenceMetricsV1 {
   float ppl_kl_check;
 };
 
+static_assert(sizeof(LingerHardwareProbeResultV1) ==
+                  LINGER_INFER_HARDWARE_PROBE_RESULT_V1_MIN_SIZE,
+              "LingerHardwareProbeResult v1/v2 layout drifted");
+static_assert(sizeof(LingerEngineConfigV1) >=
+                  LINGER_INFER_ENGINE_CONFIG_V1_MIN_SIZE,
+              "LingerEngineConfig V1_MIN_SIZE exceeds v1/v2 sizeof");
+static_assert(sizeof(LingerLoadModelResultV1) ==
+                  LINGER_INFER_LOAD_MODEL_RESULT_V1_MIN_SIZE,
+              "LingerLoadModelResult v1/v2 layout drifted");
 static_assert(offsetof(LingerLoadModelParams, vision_resolution) ==
                   offsetof(LingerLoadModelParamsV1, vision_resolution),
               "LingerLoadModelParams v1 prefix layout drifted");
@@ -90,15 +134,24 @@ static_assert(sizeof(LingerHudSampleV1) == LINGER_INFER_HUD_SAMPLE_V1_MIN_SIZE,
 static_assert(sizeof(LingerInferenceMetricsV1) ==
                   LINGER_INFER_METRICS_V1_MIN_SIZE,
               "LingerInferenceMetrics v1 layout drifted");
-// P2-5: canonical *_MIN_SIZE macros match LINGER_INFER_ABI_VERSION (v2)
+// Canonical *_MIN_SIZE macros match LINGER_INFER_ABI_VERSION (v3)
+static_assert(LINGER_INFER_HARDWARE_PROBE_RESULT_MIN_SIZE ==
+                  LINGER_INFER_HARDWARE_PROBE_RESULT_V3_MIN_SIZE,
+              "canonical HARDWARE_PROBE_RESULT_MIN_SIZE must match ABI v3");
+static_assert(LINGER_INFER_ENGINE_CONFIG_MIN_SIZE ==
+                  LINGER_INFER_ENGINE_CONFIG_V3_MIN_SIZE,
+              "canonical ENGINE_CONFIG_MIN_SIZE must match ABI v3");
 static_assert(LINGER_INFER_LOAD_MODEL_PARAMS_MIN_SIZE ==
-                  LINGER_INFER_LOAD_MODEL_PARAMS_V2_MIN_SIZE,
-              "canonical LOAD_MODEL_PARAMS_MIN_SIZE must match ABI v2");
+                  LINGER_INFER_LOAD_MODEL_PARAMS_V3_MIN_SIZE,
+              "canonical LOAD_MODEL_PARAMS_MIN_SIZE must match ABI v3");
+static_assert(LINGER_INFER_LOAD_MODEL_RESULT_MIN_SIZE ==
+                  LINGER_INFER_LOAD_MODEL_RESULT_V3_MIN_SIZE,
+              "canonical LOAD_MODEL_RESULT_MIN_SIZE must match ABI v3");
 static_assert(LINGER_INFER_HUD_SAMPLE_MIN_SIZE ==
-                  LINGER_INFER_HUD_SAMPLE_V2_MIN_SIZE,
-              "canonical HUD_SAMPLE_MIN_SIZE must match ABI v2");
-static_assert(LINGER_INFER_METRICS_MIN_SIZE == LINGER_INFER_METRICS_V2_MIN_SIZE,
-              "canonical METRICS_MIN_SIZE must match ABI v2");
+                  LINGER_INFER_HUD_SAMPLE_V3_MIN_SIZE,
+              "canonical HUD_SAMPLE_MIN_SIZE must match ABI v3");
+static_assert(LINGER_INFER_METRICS_MIN_SIZE == LINGER_INFER_METRICS_V3_MIN_SIZE,
+              "canonical METRICS_MIN_SIZE must match ABI v3");
 
 #if !defined(LINGER_WITH_LLAMA)
 void collect_chunk(const char *text, size_t length, void *user) {
@@ -265,8 +318,8 @@ void deterministic_expert_compute(uint32_t layer_id, uint32_t expert_id,
 }
 
 void test_v010_foundations_and_model_guards(const fs::path &root) {
-  REQUIRE(linger_infer_abi_version() == 2);
-  REQUIRE(std::string(linger_infer_engine_version()) == "0.2.0");
+  REQUIRE(linger_infer_abi_version() == 3);
+  REQUIRE(std::string(linger_infer_engine_version()) == "0.3.0");
 
   std::string thought;
   std::string visible;
@@ -394,22 +447,34 @@ void test_abi_v1_v2_and_handle_lifetime(const fs::path &root) {
     std::ofstream pending(bl_v2);
     pending << "PENDING:2:mali-g925\n";
   }
-  // P2-5: canonical MIN_SIZE + LINGER_INFER_ABI_VERSION succeeds everywhere.
+  // Canonical MIN_SIZE + LINGER_INFER_ABI_VERSION (v3) succeeds everywhere,
+  // and binary v2 callers pass (*_V2_MIN_SIZE, 2).
   LingerHardwareProbeResult probe_v2{};
-  probe_v2.struct_size = LINGER_INFER_HARDWARE_PROBE_RESULT_MIN_SIZE;
-  probe_v2.abi_version = LINGER_INFER_ABI_VERSION;
+  probe_v2.struct_size = LINGER_INFER_HARDWARE_PROBE_RESULT_V2_MIN_SIZE;
+  probe_v2.abi_version = LINGER_INFER_ABI_VERSION_V2;
   REQUIRE(linger_infer_probe_hardware(bl_v2.c_str(), &probe_v2) == 0);
   REQUIRE(probe_v2.abi_version == LINGER_INFER_ABI_VERSION_V2);
   REQUIRE(probe_v2.vulkan_blacklisted == 1);
+
+  LingerHardwareProbeResult probe_v3{};
+  probe_v3.struct_size = LINGER_INFER_HARDWARE_PROBE_RESULT_MIN_SIZE;
+  probe_v3.abi_version = LINGER_INFER_ABI_VERSION;
+  REQUIRE(linger_infer_probe_hardware(bl_v2.c_str(), &probe_v3) == 0);
+  REQUIRE(probe_v3.abi_version == LINGER_INFER_ABI_VERSION_V3);
+  REQUIRE(probe_v3.vulkan_blacklisted == 1);
+  REQUIRE(std::string(probe_v3.htp_arch_detected) == "none");
 
   LingerHardwareProbeResult bad_probe{};
   bad_probe.struct_size = sizeof(bad_probe);
   bad_probe.abi_version = 0;
   REQUIRE(linger_infer_probe_hardware(nullptr, &bad_probe) != 0);
-  bad_probe.abi_version = 3;
+  bad_probe.abi_version = 4;
   REQUIRE(linger_infer_probe_hardware(nullptr, &bad_probe) != 0);
   bad_probe.abi_version = 1;
   bad_probe.struct_size = 8;
+  REQUIRE(linger_infer_probe_hardware(nullptr, &bad_probe) != 0);
+  bad_probe.abi_version = LINGER_INFER_ABI_VERSION_V3;
+  bad_probe.struct_size = LINGER_INFER_HARDWARE_PROBE_RESULT_V2_MIN_SIZE;
   REQUIRE(linger_infer_probe_hardware(nullptr, &bad_probe) != 0);
 
   // Create engine using canonical v2 MIN_SIZE
@@ -1697,6 +1762,1268 @@ void test_engram_ple_and_p11_p12_p34_overflows(const fs::path &root) {
   REQUIRE(std::fabs(row0[0] - 0.25f) < 1e-5f);
 }
 
+void write_synthetic_iq4nl_split_ggufs(const fs::path &dir,
+                                       uint32_t row_dim, uint64_t n_rows,
+                                       const std::vector<uint8_t> &iq4_bytes,
+                                       fs::path &split1_out,
+                                       fs::path &split2_out) {
+  fs::create_directories(dir);
+  split1_out = dir / "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf";
+  split2_out = dir / "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf";
+
+  // Split-1: core layer tensor only (no per_layer_token_embd.weight)
+  {
+    std::vector<uint8_t> out;
+    out.insert(out.end(), {'G', 'G', 'U', 'F'});
+    append_le32(out, 3);
+    append_le64(out, 1);
+    append_le64(out, 1);
+    append_gguf_str(out, "general.alignment");
+    append_le32(out, 4);
+    append_le32(out, 32);
+    append_gguf_str(out, "blk.0.attn_norm.weight");
+    append_le32(out, 1);
+    append_le64(out, 32);
+    append_le32(out, 0);  // F32
+    append_le64(out, 0);
+    while (out.size() % 32 != 0)
+      out.push_back(0);
+    out.resize(out.size() + 32 * 4, 0);
+    std::ofstream f(split1_out, std::ios::binary | std::ios::trunc);
+    REQUIRE(f.good());
+    f.write(reinterpret_cast<const char *>(out.data()),
+            static_cast<std::streamsize>(out.size()));
+    REQUIRE(f.good());
+  }
+
+  // Split-2: Unsloth Qwen4-35B-A3B `per_layer_token_embd.weight` with
+  // ggml_type=20 (IQ4_NL), preceded by a small odd-sized tensor to verify
+  // non-trivial offset + multi-block row strides.
+  {
+    constexpr uint64_t kAlign = 32;
+    const uint64_t prefix_bytes = 32 * 4;
+    const uint64_t iq4_rel_offset = prefix_bytes;
+    std::vector<uint8_t> out;
+    out.insert(out.end(), {'G', 'G', 'U', 'F'});
+    append_le32(out, 3);
+    append_le64(out, 2);
+    append_le64(out, 1);
+    append_gguf_str(out, "general.alignment");
+    append_le32(out, 4);
+    append_le32(out, static_cast<uint32_t>(kAlign));
+
+    append_gguf_str(out, "output_norm.weight");
+    append_le32(out, 1);
+    append_le64(out, 32);
+    append_le32(out, 0);  // F32
+    append_le64(out, 0);
+
+    append_gguf_str(out, "per_layer_token_embd.weight");
+    append_le32(out, 2);
+    append_le64(out, row_dim);
+    append_le64(out, n_rows);
+    append_le32(out, linger::engram::kGgmlTypeIq4Nl);  // ggml_type=20
+    append_le64(out, iq4_rel_offset);
+
+    while (out.size() % kAlign != 0)
+      out.push_back(0);
+    const size_t data_start = out.size();
+    out.resize(data_start + iq4_rel_offset + iq4_bytes.size(), 0);
+    std::memcpy(out.data() + data_start + iq4_rel_offset, iq4_bytes.data(),
+                iq4_bytes.size());
+    std::ofstream f(split2_out, std::ios::binary | std::ios::trunc);
+    REQUIRE(f.good());
+    f.write(reinterpret_cast<const char *>(out.data()),
+            static_cast<std::streamsize>(out.size()));
+    REQUIRE(f.good());
+  }
+}
+
+void test_engram_iq4_nl_and_stress(const fs::path &root) {
+  using namespace linger::engram;
+
+  // 1. Verify exact 16-entry kvalues_iq4nl LUT + FP16 scale edge cases
+  //    (positive, negative, +0.0, -0.0, subnormals, max finite) + unaligned
+  //    pointers (UBSAN clean).
+  const std::vector<uint16_t> edge_scales = {
+      0x3c00,  // +1.0
+      0xbc00,  // -1.0
+      0x3800,  // +0.5
+      0xb400,  // -0.25
+      0x4280,  // +3.25
+      0x0000,  // +0.0
+      0x8000,  // -0.0
+      0x0001,  // smallest +subnormal (2^-24)
+      0x03ff,  // largest +subnormal (1023 * 2^-24)
+      0x8001,  // smallest -subnormal
+      0x83ff,  // largest -subnormal
+      0x7bff,  // +65504.0 (max finite fp16)
+      0xfbff,  // -65504.0 (min finite fp16)
+      0x3555,  // ~0.333251953
+      0xb99a,  // ~-0.600097656
+      0x2c00,  // +0.0625
+  };
+
+  auto ref_fp16_to_f32 = [](uint16_t h) -> float {
+    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    const uint32_t frac = h & 0x03ffu;
+    if (exp == 0) {
+      if (frac == 0) {
+        float z = 0.0f;
+        std::memcpy(&z, &sign, sizeof(z));
+        return z;
+      }
+      const float v = std::ldexp(static_cast<float>(frac), -24);
+      return sign ? -v : v;
+    }
+    const uint32_t bits = sign | ((exp + 112u) << 23) | (frac << 13);
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+  };
+
+  // Build 16 blocks (= 512 elements) testing EVERY scale and EVERY low/high
+  // nibble value 0..15.
+  const uint32_t n_blocks = static_cast<uint32_t>(edge_scales.size());
+  const uint32_t test_dim = n_blocks * kQk4Nl;
+  std::vector<uint8_t> blocks(n_blocks * kBlockIq4NlBytes, 0);
+  for (uint32_t b = 0; b < n_blocks; ++b) {
+    uint8_t *blk = blocks.data() + b * kBlockIq4NlBytes;
+    const uint16_t sc = edge_scales[b];
+    blk[0] = static_cast<uint8_t>(sc & 0xffu);
+    blk[1] = static_cast<uint8_t>((sc >> 8) & 0xffu);
+    for (uint32_t j = 0; j < 16u; ++j) {
+      const uint8_t lo = static_cast<uint8_t>((j + b) & 0x0fu);
+      const uint8_t hi = static_cast<uint8_t>((15u - j + b) & 0x0fu);
+      blk[2u + j] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+  }
+
+  std::vector<float> got;
+  REQUIRE(dequantize_engram_row(kGgmlTypeIq4Nl, blocks.data(), blocks.size(),
+                                test_dim, got));
+  REQUIRE(got.size() == test_dim);
+
+  // Verify bit-exact match against independent reference formula
+  for (uint32_t b = 0; b < n_blocks; ++b) {
+    const float d = ref_fp16_to_f32(edge_scales[b]);
+    for (uint32_t j = 0; j < 16u; ++j) {
+      const uint8_t lo = static_cast<uint8_t>((j + b) & 0x0fu);
+      const uint8_t hi = static_cast<uint8_t>((15u - j + b) & 0x0fu);
+      const float exp_lo = d * static_cast<float>(kValuesIq4Nl[lo]);
+      const float exp_hi = d * static_cast<float>(kValuesIq4Nl[hi]);
+      REQUIRE(std::memcmp(&got[b * 32u + j], &exp_lo, sizeof(float)) == 0);
+      REQUIRE(std::memcmp(&got[b * 32u + j + 16u], &exp_hi, sizeof(float)) ==
+              0);
+    }
+  }
+
+  // Unaligned buffer offsets (+1, +3, +7 bytes) -> bit-identical & UBSAN clean!
+  for (size_t shift : {1u, 3u, 7u}) {
+    std::vector<uint8_t> shifted(shift + blocks.size(), 0xCC);
+    std::memcpy(shifted.data() + shift, blocks.data(), blocks.size());
+    std::vector<float> unaligned_out;
+    REQUIRE(dequantize_engram_row(kGgmlTypeIq4Nl, shifted.data() + shift,
+                                  blocks.size(), test_dim, unaligned_out));
+    REQUIRE(std::memcmp(unaligned_out.data(), got.data(),
+                        test_dim * sizeof(float)) == 0);
+  }
+
+#if defined(LINGER_WITH_LLAMA)
+  // Bit-exact verification against llama.cpp's OWN dequantize_row_iq4_nl!
+  {
+    const auto *traits = ggml_get_type_traits(GGML_TYPE_IQ4_NL);
+    REQUIRE(traits != nullptr && traits->to_float != nullptr);
+    REQUIRE(traits->blck_size == static_cast<int64_t>(kQk4Nl));
+    REQUIRE(traits->type_size == kBlockIq4NlBytes);
+
+    std::vector<float> llama_out(test_dim, 0.0f);
+    traits->to_float(blocks.data(), llama_out.data(),
+                     static_cast<int64_t>(test_dim));
+    REQUIRE(std::memcmp(got.data(), llama_out.data(),
+                        test_dim * sizeof(float)) == 0);
+
+    // Also test Qwen4-sized 2048-dim multi-block row (64 blocks = 1152 bytes)
+    constexpr uint32_t kQwenDim = 2048;
+    std::vector<uint8_t> big_row((kQwenDim / kQk4Nl) * kBlockIq4NlBytes);
+    for (uint32_t b = 0; b < kQwenDim / kQk4Nl; ++b) {
+      const uint16_t sc = edge_scales[b % edge_scales.size()];
+      big_row[b * kBlockIq4NlBytes + 0] = static_cast<uint8_t>(sc & 0xffu);
+      big_row[b * kBlockIq4NlBytes + 1] =
+          static_cast<uint8_t>((sc >> 8) & 0xffu);
+      for (uint32_t j = 0; j < 16u; ++j) {
+        big_row[b * kBlockIq4NlBytes + 2u + j] =
+            static_cast<uint8_t>(((b * 7u + j) * 13u) & 0xffu);
+      }
+    }
+    std::vector<float> our_big, llama_big(kQwenDim, 0.0f);
+    REQUIRE(dequantize_engram_row(kGgmlTypeIq4Nl, big_row.data(),
+                                  big_row.size(), kQwenDim, our_big));
+    traits->to_float(big_row.data(), llama_big.data(),
+                     static_cast<int64_t>(kQwenDim));
+    REQUIRE(std::memcmp(our_big.data(), llama_big.data(),
+                        kQwenDim * sizeof(float)) == 0);
+    // Also verify exhaustive 65,536-pattern FP16 bit-exact parity (including
+    // quieted sNaN, e.g. 0x7c01 -> 0x7fc02000) against llama.cpp's OWN
+    // ggml_fp16_to_fp32 and GGML_TYPE_IQ4_NL dequantizer!
+    {
+      constexpr uint32_t kAllFp16 = 65536u;
+      std::vector<uint8_t> f16_raw(kAllFp16 * 2u);
+      for (uint32_t h = 0; h < kAllFp16; ++h) {
+        f16_raw[h * 2u + 0u] = static_cast<uint8_t>(h & 0xffu);
+        f16_raw[h * 2u + 1u] = static_cast<uint8_t>((h >> 8) & 0xffu);
+      }
+      std::vector<float> our_f16;
+      REQUIRE(dequantize_engram_row(1u, f16_raw.data(), f16_raw.size(),
+                                    kAllFp16, our_f16));
+      REQUIRE(our_f16.size() == kAllFp16);
+      for (uint32_t h = 0; h < kAllFp16; ++h) {
+        const float ref = ggml_fp16_to_fp32(static_cast<ggml_fp16_t>(h));
+        REQUIRE(std::memcmp(&our_f16[h], &ref, sizeof(float)) == 0);
+      }
+
+      // Verify all 65,536 fp16 scales through IQ4_NL (16 nibble pairs/block)
+      // in batches of 1024 blocks (32768 elements) against traits->to_float.
+      constexpr uint32_t kBatchBlocks = 1024u;
+      constexpr uint32_t kBatchDim = kBatchBlocks * kQk4Nl;
+      std::vector<uint8_t> iq_batch(kBatchBlocks * kBlockIq4NlBytes);
+      std::vector<float> our_iq, llama_iq(kBatchDim, 0.0f);
+      for (uint32_t base = 0; base < kAllFp16; base += kBatchBlocks) {
+        for (uint32_t b = 0; b < kBatchBlocks; ++b) {
+          const uint32_t h = base + b;
+          uint8_t *blk = iq_batch.data() + b * kBlockIq4NlBytes;
+          blk[0] = static_cast<uint8_t>(h & 0xffu);
+          blk[1] = static_cast<uint8_t>((h >> 8) & 0xffu);
+          for (uint32_t j = 0; j < 16u; ++j) {
+            blk[2u + j] = static_cast<uint8_t>((j & 0x0fu) |
+                                               (((15u - j) & 0x0fu) << 4));
+          }
+        }
+        REQUIRE(dequantize_engram_row(kGgmlTypeIq4Nl, iq_batch.data(),
+                                      iq_batch.size(), kBatchDim, our_iq));
+        traits->to_float(iq_batch.data(), llama_iq.data(),
+                         static_cast<int64_t>(kBatchDim));
+        REQUIRE(std::memcmp(our_iq.data(), llama_iq.data(),
+                            kBatchDim * sizeof(float)) == 0);
+      }
+    }
+  }
+#endif
+
+  // Exhaustive 65,536-pattern FP16 + sNaN quieting check (runs in ALL builds,
+  // including host mock without LINGER_WITH_LLAMA).
+  {
+    constexpr uint32_t kAllFp16 = 65536u;
+    std::vector<uint8_t> f16_raw(kAllFp16 * 2u);
+    for (uint32_t h = 0; h < kAllFp16; ++h) {
+      f16_raw[h * 2u + 0u] = static_cast<uint8_t>(h & 0xffu);
+      f16_raw[h * 2u + 1u] = static_cast<uint8_t>((h >> 8) & 0xffu);
+    }
+    std::vector<float> got_f16;
+    REQUIRE(dequantize_engram_row(1u, f16_raw.data(), f16_raw.size(), kAllFp16,
+                                  got_f16));
+    REQUIRE(got_f16.size() == kAllFp16);
+
+    auto bits_of = [](float f) {
+      uint32_t b = 0;
+      std::memcpy(&b, &f, sizeof(b));
+      return b;
+    };
+    // Explicit IEEE-754 / ggml_fp16_to_fp32 bit-exact checks for +/-0, +/-Inf,
+    // +/-sNaN (must set quiet bit 0x00400000), and +/-qNaN.
+    REQUIRE(bits_of(got_f16[0x0000]) == 0x00000000u);
+    REQUIRE(bits_of(got_f16[0x8000]) == 0x80000000u);
+    REQUIRE(bits_of(got_f16[0x7c00]) == 0x7f800000u);
+    REQUIRE(bits_of(got_f16[0xfc00]) == 0xff800000u);
+    REQUIRE(bits_of(got_f16[0x7c01]) == 0x7fc02000u);
+    REQUIRE(bits_of(got_f16[0xfc01]) == 0xffc02000u);
+    REQUIRE(bits_of(got_f16[0x7dff]) == 0x7fffe000u);
+    REQUIRE(bits_of(got_f16[0x7e00]) == 0x7fc00000u);
+    REQUIRE(bits_of(got_f16[0xffff]) == 0xffffe000u);
+
+    for (uint32_t h = 0; h < kAllFp16; ++h) {
+      const uint32_t sign = (h & 0x8000u) << 16;
+      const uint32_t exp = (h >> 10) & 0x1fu;
+      const uint32_t frac = h & 0x03ffu;
+      uint32_t expected_bits = 0;
+      if (exp == 0) {
+        if (frac == 0) {
+          expected_bits = sign;
+        } else {
+          float v = std::ldexp(static_cast<float>(frac), -24);
+          if (sign)
+            v = -v;
+          expected_bits = bits_of(v);
+        }
+      } else if (exp == 31) {
+        expected_bits = frac == 0
+                            ? (sign | 0x7f800000u)
+                            : (sign | 0x7f800000u | 0x00400000u | (frac << 13));
+      } else {
+        expected_bits = sign | ((exp + 112u) << 23) | (frac << 13);
+      }
+      REQUIRE(bits_of(got_f16[h]) == expected_bits);
+    }
+  }
+
+  // 2. Bounds & corruption safety on dequantize_engram_row
+  {
+    std::vector<float> dummy;
+    REQUIRE(!dequantize_engram_row(kGgmlTypeIq4Nl, nullptr, 18, 32, dummy));
+    REQUIRE(!dequantize_engram_row(kGgmlTypeIq4Nl, blocks.data(), 17, 32,
+                                   dummy));  // truncated block!
+    REQUIRE(!dequantize_engram_row(kGgmlTypeIq4Nl, blocks.data(), blocks.size(),
+                                   0, dummy));
+    REQUIRE(!dequantize_engram_row(kGgmlTypeIq4Nl, blocks.data(), blocks.size(),
+                                   30, dummy));  // non-multiple of 32
+    REQUIRE(!dequantize_engram_row(kGgmlTypeIq4Nl, blocks.data(), blocks.size(),
+                                   33, dummy));
+  }
+
+  // 3. End-to-end Unsloth Qwen4-35B-A3B Split-2 IQ4_NL GGUF + LENGRAM1 v1 +
+  //    prefetch + concurrent stress under ASAN/UBSAN
+  constexpr uint32_t kRowDim = 256;  // 8 IQ4_NL blocks -> 144 bytes/row
+  constexpr uint64_t kRows = 128;
+  const size_t row_bytes = (kRowDim / kQk4Nl) * kBlockIq4NlBytes;
+  std::vector<uint8_t> table_raw(kRows * row_bytes, 0);
+  for (uint64_t r = 0; r < kRows; ++r) {
+    for (uint32_t b = 0; b < kRowDim / kQk4Nl; ++b) {
+      uint8_t *blk = table_raw.data() + r * row_bytes + b * kBlockIq4NlBytes;
+      const uint16_t sc = edge_scales[(r + b) % edge_scales.size()];
+      blk[0] = static_cast<uint8_t>(sc & 0xffu);
+      blk[1] = static_cast<uint8_t>((sc >> 8) & 0xffu);
+      for (uint32_t j = 0; j < 16u; ++j) {
+        blk[2u + j] = static_cast<uint8_t>(((r * 5u + b * 3u + j) & 0x0fu) |
+                                           (((r + j) & 0x0fu) << 4));
+      }
+    }
+  }
+
+  fs::path split1, split2;
+  write_synthetic_iq4nl_split_ggufs(root / "qwen4_iq4_splits", kRowDim, kRows,
+                                    table_raw, split1, split2);
+
+  // Precompute golden F32 rows
+  std::vector<std::vector<float>> golden_rows(kRows);
+  for (uint64_t r = 0; r < kRows; ++r) {
+    REQUIRE(dequantize_engram_row(kGgmlTypeIq4Nl,
+                                  table_raw.data() + r * row_bytes, row_bytes,
+                                  kRowDim, golden_rows[r]));
+  }
+
+  std::string err;
+  // Direct Split-2 open (mmap + pread) AND Split-1 auto-discovery!
+  for (const fs::path &open_path : {split2, split1}) {
+    for (bool use_mmap : {true, false}) {
+      EngramOffloadStore store;
+      REQUIRE(store.open(open_path, 8192, use_mmap, err));
+      const auto st0 = store.stats();
+      REQUIRE(st0.is_gguf_backing);
+      REQUIRE(st0.ggml_type == kGgmlTypeIq4Nl);
+      REQUIRE(st0.row_dim == kRowDim);
+      REQUIRE(st0.n_rows == kRows);
+      REQUIRE(st0.row_bytes == row_bytes);
+
+      const uint64_t pref_ids[4] = {0, 17, 63, 127};
+      REQUIRE(store.prefetch_rows(pref_ids, 4) == 4);
+      const uint32_t ng_toks[3] = {42, 1337, 9001};
+      REQUIRE(store.prefetch_ngram(ng_toks, 3, 1));
+      REQUIRE(store.stats().prefetches >= 5);
+
+      for (uint64_t r : {0ull, 1ull, 17ull, 63ull, 127ull}) {
+        std::vector<float> row;
+        REQUIRE(store.lookup_row(r, row, &err));
+        REQUIRE(std::memcmp(row.data(), golden_rows[r].data(),
+                            kRowDim * sizeof(float)) == 0);
+      }
+      // Out-of-range row rejected cleanly
+      std::vector<float> bad_row;
+      REQUIRE(!store.lookup_row(kRows, bad_row, &err));
+
+      // N-gram lookup matches golden hashed row
+      const uint64_t expected_row =
+          EngramOffloadStore::hash_ngram_row(ng_toks, 3, 1, kRows);
+      std::vector<float> ng_row;
+      REQUIRE(store.lookup_ngram(ng_toks, 3, 1, ng_row, &err));
+      REQUIRE(std::memcmp(ng_row.data(), golden_rows[expected_row].data(),
+                          kRowDim * sizeof(float)) == 0);
+    }
+  }
+
+  // LENGRAM1 v1 standalone table with IQ4_NL (ggml_type=20)
+  const fs::path lengram_iq4 = root / "engram_iq4nl.ple";
+  REQUIRE(EngramOffloadStore::write_standalone_table(
+      lengram_iq4, kRows, kRowDim, kGgmlTypeIq4Nl, table_raw.data(),
+      table_raw.size(), err));
+  {
+    EngramOffloadStore store;
+    REQUIRE(store.open(lengram_iq4, 8192, false, err));
+    REQUIRE(store.stats().ggml_type == kGgmlTypeIq4Nl);
+    std::vector<float> row;
+    REQUIRE(store.lookup_row(19, row, &err));
+    REQUIRE(std::memcmp(row.data(), golden_rows[19].data(),
+                        kRowDim * sizeof(float)) == 0);
+
+    // Concurrent multi-threaded lookup + prefetch + evict stress
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> failures{0};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+      readers.emplace_back([&, t] {
+        for (int iter = 0; iter < 80; ++iter) {
+          const uint64_t r = static_cast<uint64_t>((t * 31 + iter) % kRows);
+          if ((iter % 4) == 0) {
+            store.prefetch_rows(&r, 1);
+          }
+          std::vector<float> out;
+          if (!store.lookup_row(r, out) || out.size() != kRowDim ||
+              std::memcmp(out.data(), golden_rows[r].data(),
+                          kRowDim * sizeof(float)) != 0) {
+            failures.fetch_add(1);
+          }
+        }
+      });
+    }
+    std::thread evictor([&] {
+      while (!stop.load(std::memory_order_acquire)) {
+        store.evict_all_resident();
+        std::this_thread::yield();
+      }
+    });
+    for (auto &th : readers)
+      th.join();
+    stop.store(true, std::memory_order_release);
+    evictor.join();
+    REQUIRE(failures.load() == 0);
+  }
+
+  // Truncated IQ4_NL GGUF file -> rejected fail-closed at open()!
+  {
+    const fs::path trunc_gguf = root / "truncated_iq4nl.gguf";
+    fs::copy_file(split2, trunc_gguf, fs::copy_options::overwrite_existing);
+    fs::resize_file(trunc_gguf, fs::file_size(trunc_gguf) - 7);
+    EngramOffloadStore store;
+    REQUIRE(!store.open(trunc_gguf, 8192, true, err));
+    REQUIRE(!store.open(trunc_gguf, 8192, false, err));
+  }
+
+  // Truncated IQ4_NL LENGRAM1 file -> rejected fail-closed at open()!
+  {
+    const fs::path trunc_ple = root / "truncated_iq4nl.ple";
+    fs::copy_file(lengram_iq4, trunc_ple, fs::copy_options::overwrite_existing);
+    fs::resize_file(trunc_ple, fs::file_size(trunc_ple) - 1);
+    EngramOffloadStore store;
+    REQUIRE(!store.open(trunc_ple, 8192, true, err));
+    REQUIRE(!store.open(trunc_ple, 8192, false, err));
+  }
+}
+
+void test_hexagon_htp_fastrpc_circuit_breaker_and_stability(
+    const fs::path &root) {
+  using namespace linger::hexagon;
+
+  // 1. BCD ARCH_VER decoding + normalization across v73-v85 + edge cases
+  REQUIRE(decode_fastrpc_arch_ver(0x73) == 73);
+  REQUIRE(decode_fastrpc_arch_ver(0x75) == 75);
+  REQUIRE(decode_fastrpc_arch_ver(0x79) == 79);
+  REQUIRE(decode_fastrpc_arch_ver(0x81) == 81);
+  REQUIRE(decode_fastrpc_arch_ver(0x85) == 85);
+  REQUIRE(decode_fastrpc_arch_ver(0x00000185) == 85);
+  REQUIRE(decode_fastrpc_arch_ver(0xAB) == 0);
+  REQUIRE(normalize_supported_htp_arch(68) == 0);
+  REQUIRE(normalize_supported_htp_arch(73) == 73);
+  REQUIRE(normalize_supported_htp_arch(74) == 73);
+  REQUIRE(normalize_supported_htp_arch(75) == 75);
+  REQUIRE(normalize_supported_htp_arch(79) == 79);
+  REQUIRE(normalize_supported_htp_arch(81) == 81);
+  REQUIRE(normalize_supported_htp_arch(83) == 81);
+  REQUIRE(normalize_supported_htp_arch(85) == 85);
+  REQUIRE(normalize_supported_htp_arch(87) == 85);
+  REQUIRE(parse_htp_arch_tag("v79") == 79);
+  REQUIRE(parse_htp_arch_tag("V85") == 85);
+  REQUIRE(parse_htp_arch_tag("81") == 81);
+  REQUIRE(parse_htp_arch_tag("bad") == 0);
+
+  // 2. Dynamic FastRPC probe across all five Snapdragon generations (v73-v85)
+  //    AND proof that sentinel is durably written BEFORE open_driver and
+  //    removed cleanly AFTER probing!
+  const fs::path htp_dir = root / "htp_cache_dir";
+  fs::create_directories(htp_dir);
+  for (const char *arch : {"v73", "v75", "v79", "v81", "v85"}) {
+    std::ofstream skel(htp_dir / (std::string("libggml-htp-") + arch + ".so"));
+    skel << "placeholder";
+  }
+
+  struct ArchCase {
+    uint32_t bcd;
+    uint32_t expected_ver;
+    const char *tag;
+    bool expect_multi;
+    bool expect_dma64;
+  };
+  const std::vector<ArchCase> cases = {
+      {0x73, 73, "v73", false, false},
+      {0x75, 75, "v75", true, false},
+      {0x79, 79, "v79", true, false},
+      {0x81, 81, "v81", true, true},
+      {0x85, 85, "v85", true, true},
+  };
+  const fs::path sentinel_file = htp_dir / ".linger_htp_probe.sentinel";
+  for (const auto &c : cases) {
+    bool saw_armed_sentinel = false;
+    FastRpcProbeTransport transport{};
+    transport.open_driver = [&](std::string &) -> bool {
+      // Sentinel MUST already exist on disk before dlopen/FastRPC runs!
+      saw_armed_sentinel = fs::exists(sentinel_file) &&
+                           is_htp_sentinel_tripped(sentinel_file);
+      return true;
+    };
+    transport.query_capability = [&](uint32_t domain, uint32_t attr_id,
+                                     uint32_t &out_cap) -> int {
+      REQUIRE(domain == kFastRpcCdspDomainId);
+      if (attr_id == kFastRpcAttrDomainSupport) {
+        out_cap = 1;
+        return 0;
+      }
+      if (attr_id == kFastRpcAttrArchVer) {
+        out_cap = c.bcd;
+        return 0;
+      }
+      if (attr_id == kFastRpcAttrHvx128B) {
+        out_cap = (c.expected_ver == 73) ? 4 : 8;
+        return 0;
+      }
+      if (attr_id == kFastRpcAttrVtcmPage) {
+        out_cap = 4u * 1024u * 1024u;
+        return 0;
+      }
+      if (attr_id == kFastRpcAttrVtcmCount) {
+        out_cap = 2u;
+        return 0;
+      }
+      return -1;
+    };
+    transport.close_driver = []() {};
+
+    const auto res =
+        probe_htp_hardware(nullptr, htp_dir.c_str(), &transport);
+    REQUIRE(saw_armed_sentinel);
+    REQUIRE(!fs::exists(sentinel_file));  // Cleared immediately on success!
+    REQUIRE(res.htp_available);
+    REQUIRE(!res.safe_mode_tripped);
+    REQUIRE(res.skel_present);
+    REQUIRE(res.arch_version == c.expected_ver);
+    REQUIRE(res.arch_tag == c.tag);
+    REQUIRE(res.multi_session_supported == c.expect_multi);
+    REQUIRE(res.dma64_supported == c.expect_dma64);
+    REQUIRE(res.vtcm_mb == 8);
+    REQUIRE(!res.soc_name.empty());
+  }
+
+  // 3. Persistent Crash-Loop Circuit Breaker:
+  //    Simulate a broken vendor ROM SIGSEGV leaving PROBING:... on disk ->
+  //    subsequent startups MUST NOT invoke libcdsprpc.so at all, MUST trip
+  //    htp_safe_mode_tripped = true, fall back cleanly, and recover ONLY after
+  //    linger_infer_reset_htp_safe_mode()!
+  REQUIRE(arm_htp_probe_sentinel(sentinel_file, "simulated_sigsegv"));
+  REQUIRE(is_htp_sentinel_tripped(sentinel_file));
+
+  std::atomic<int> open_calls{0};
+  FastRpcProbeTransport spy_transport{};
+  spy_transport.open_driver = [&](std::string &) -> bool {
+    open_calls.fetch_add(1);
+    return true;
+  };
+  spy_transport.query_capability = [&](uint32_t, uint32_t attr_id,
+                                       uint32_t &out_cap) -> int {
+    if (attr_id == kFastRpcAttrArchVer) {
+      out_cap = 0x79;
+      return 0;
+    }
+    if (attr_id == kFastRpcAttrDomainSupport) {
+      out_cap = 1;
+      return 0;
+    }
+    return -1;
+  };
+  spy_transport.close_driver = []() {};
+
+  const auto tripped =
+      probe_htp_hardware(nullptr, htp_dir.c_str(), &spy_transport);
+  REQUIRE(open_calls.load() == 0);  // ZERO dlopen("libcdsprpc.so") calls!
+  REQUIRE(tripped.safe_mode_tripped);
+  REQUIRE(!tripped.htp_available);
+  REQUIRE(tripped.arch_tag == "none");
+  // Sentinel transitioned durably to TRIPPED:
+  {
+    std::ifstream in(sentinel_file);
+    std::string content((std::istreambuf_iterator<char>(in)), {});
+    REQUIRE(content.rfind("TRIPPED:", 0) == 0);
+  }
+
+  // C-ABI v3 probe_hardware_ex observes tripped safe mode and falls back
+  // cleanly to Vulkan/CPU without crashing!
+  LingerHardwareProbeResult cabi_probe{};
+  cabi_probe.struct_size = LINGER_INFER_HARDWARE_PROBE_RESULT_MIN_SIZE;
+  cabi_probe.abi_version = LINGER_INFER_ABI_VERSION;
+  REQUIRE(linger_infer_probe_hardware_ex(nullptr, htp_dir.c_str(),
+                                         &cabi_probe) == 0);
+  REQUIRE(cabi_probe.htp_safe_mode_tripped == 1);
+  REQUIRE(cabi_probe.htp_available == 0);
+  REQUIRE(std::string(cabi_probe.htp_arch_detected) == "none");
+  REQUIRE(std::string(cabi_probe.active_backend) != "hexagon-htp");
+
+  // Manual reset clears sentinel -> subsequent probe invokes FastRPC cleanly!
+  REQUIRE(linger_infer_reset_htp_safe_mode(htp_dir.c_str()) == 0);
+  REQUIRE(!fs::exists(sentinel_file));
+  const auto recovered =
+      probe_htp_hardware(nullptr, htp_dir.c_str(), &spy_transport);
+  REQUIRE(open_calls.load() == 1);
+  REQUIRE(!recovered.safe_mode_tripped);
+  REQUIRE(recovered.htp_available);
+  REQUIRE(recovered.arch_tag == "v79");
+
+  // Corrupt/empty sentinel file also trips fail-closed!
+  {
+    std::ofstream corrupt(sentinel_file, std::ios::trunc);
+  }
+  const auto corrupt_res =
+      probe_htp_hardware(nullptr, htp_dir.c_str(), &spy_transport);
+  REQUIRE(open_calls.load() == 1);  // Still not called!
+  REQUIRE(corrupt_res.safe_mode_tripped);
+  REQUIRE(linger_infer_reset_htp_safe_mode(htp_dir.c_str()) == 0);
+
+  // 3b. [P1-1] Circuit Breaker MUST fail closed when NO sentinel path resolves
+  //     (null/empty htp_runtime_dir, blacklist_path, and LINGER_HTP_STATE_DIR):
+  //     open_calls == 0, htp_available == false, zero unguarded dlopen!
+  {
+    const char *saved_state_dir = std::getenv("LINGER_HTP_STATE_DIR");
+    const std::string saved_state_str =
+        saved_state_dir ? std::string(saved_state_dir) : std::string();
+    ::unsetenv("LINGER_HTP_STATE_DIR");
+
+    std::atomic<int> unguarded_opens{0};
+    FastRpcProbeTransport fail_closed_spy{};
+    fail_closed_spy.open_driver = [&](std::string &) -> bool {
+      unguarded_opens.fetch_add(1);
+      return true;
+    };
+    fail_closed_spy.query_capability = [&](uint32_t, uint32_t,
+                                           uint32_t &out_cap) -> int {
+      out_cap = 0x79;
+      return 0;
+    };
+    fail_closed_spy.close_driver = []() {};
+
+    const auto null_res =
+        probe_htp_hardware(nullptr, nullptr, &fail_closed_spy);
+    REQUIRE(unguarded_opens.load() == 0);
+    REQUIRE(!null_res.htp_available);
+    REQUIRE(null_res.arch_tag == "none");
+    REQUIRE(null_res.diagnostic == "htp_sentinel_path_unavailable");
+
+    const auto empty_res = probe_htp_hardware("", "", &fail_closed_spy);
+    REQUIRE(unguarded_opens.load() == 0);
+    REQUIRE(!empty_res.htp_available);
+    REQUIRE(empty_res.arch_tag == "none");
+
+    REQUIRE(!arm_htp_probe_sentinel(fs::path{}, "empty_test"));
+    REQUIRE(!HtpSentinelGuard::acquire(fs::path{}, "empty_bringup").armed());
+    int stage_calls = 0;
+    REQUIRE(!run_guarded_htp_bringup(
+        fs::path{},
+        [&]() {
+          ++stage_calls;
+          return true;
+        },
+        [&]() {
+          ++stage_calls;
+          return true;
+        },
+        [&]() {
+          ++stage_calls;
+          return true;
+        }));
+    REQUIRE(stage_calls == 0);
+
+    if (saved_state_dir) {
+      ::setenv("LINGER_HTP_STATE_DIR", saved_state_str.c_str(), 1);
+    }
+  }
+
+  // 3c. [P2-1] 8-thread concurrent sentinel stress (1600 ops -> 0 failures)
+  //     AND proof that concurrent probe/reset cannot disarm an active probe's
+  //     sentinel while another thread is inside open_driver!
+  {
+    const fs::path stress_dir = root / "htp_stress_dir";
+    fs::create_directories(stress_dir);
+    std::atomic<int> stress_failures{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 8; ++t) {
+      workers.emplace_back([&, t]() {
+        const fs::path own_dir = stress_dir / ("t" + std::to_string(t));
+        fs::create_directories(own_dir);
+        const fs::path own_sent = own_dir / ".linger_htp_probe.sentinel";
+        for (int iter = 0; iter < 200; ++iter) {
+          if (!arm_htp_probe_sentinel(own_sent, "stress")) {
+            stress_failures.fetch_add(1);
+          }
+          if (!clear_htp_probe_sentinel(own_sent)) {
+            stress_failures.fetch_add(1);
+          }
+        }
+      });
+    }
+    for (auto &th : workers)
+      th.join();
+    REQUIRE(stress_failures.load() == 0);
+
+    // Concurrent probes sharing the SAME sentinel path: Thread A pauses inside
+    // open_driver; Thread B runs probe + attempts clear + attempts reset ->
+    // sentinel MUST stay on disk until Thread A finishes!
+    const fs::path shared_dir = root / "htp_shared_dir";
+    fs::create_directories(shared_dir);
+    const fs::path shared_sent = shared_dir / ".linger_htp_probe.sentinel";
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool a_entered = false;
+    bool allow_a_exit = false;
+    bool a_saw_sentinel_on_exit = false;
+
+    FastRpcProbeTransport slow_t{};
+    slow_t.open_driver = [&](std::string &) -> bool {
+      {
+        std::lock_guard lk(gate_mu);
+        a_entered = true;
+      }
+      gate_cv.notify_all();
+      std::unique_lock lk(gate_mu);
+      gate_cv.wait(lk, [&]() { return allow_a_exit; });
+      a_saw_sentinel_on_exit = fs::exists(shared_sent);
+      return true;
+    };
+    slow_t.query_capability = [&](uint32_t, uint32_t attr_id,
+                                  uint32_t &out_cap) -> int {
+      if (attr_id == kFastRpcAttrArchVer) {
+        out_cap = 0x79;
+        return 0;
+      }
+      if (attr_id == kFastRpcAttrDomainSupport) {
+        out_cap = 1;
+        return 0;
+      }
+      return -1;
+    };
+    slow_t.close_driver = []() {};
+
+    HtpProbeResult res_a{};
+    std::thread thread_a([&]() {
+      res_a = probe_htp_hardware(nullptr, shared_dir.c_str(), &slow_t);
+    });
+    {
+      std::unique_lock lk(gate_mu);
+      gate_cv.wait(lk, [&]() { return a_entered; });
+    }
+
+    // Thread B finishes a fast probe on the SAME sentinel path while Thread A
+    // is still inside open_driver.
+    const auto res_b =
+        probe_htp_hardware(nullptr, shared_dir.c_str(), &spy_transport);
+    REQUIRE(res_b.htp_available);
+    REQUIRE(!res_b.safe_mode_tripped);
+    // Sentinel MUST remain on disk while Thread A is still inside open_driver!
+    REQUIRE(fs::exists(shared_sent));
+    // Direct clear and reset MUST refuse to delete an active probe's sentinel!
+    REQUIRE(!clear_htp_probe_sentinel(shared_sent));
+    REQUIRE(linger_infer_reset_htp_safe_mode(shared_dir.c_str()) == -2);
+    REQUIRE(fs::exists(shared_sent));
+
+    {
+      std::lock_guard lk(gate_mu);
+      allow_a_exit = true;
+    }
+    gate_cv.notify_all();
+    thread_a.join();
+
+    REQUIRE(a_saw_sentinel_on_exit);
+    REQUIRE(res_a.htp_available);
+    REQUIRE(!fs::exists(shared_sent));  // Disarmed only after ALL guards done!
+  }
+
+  // 3d. [P2-2] Sentinel stays armed across backend load -> model load ->
+  //     context init (lazy FastRPC session allocation) and clears ONLY after!
+  {
+    const fs::path bringup_dir = root / "htp_bringup_dir";
+    fs::create_directories(bringup_dir);
+    const fs::path bringup_sent = bringup_dir / ".linger_htp_probe.sentinel";
+    bool saw_in_backend = false;
+    bool saw_in_model = false;
+    bool saw_in_ctx = false;
+    bool tripped_flag = false;
+    std::string diag;
+    REQUIRE(run_guarded_htp_bringup(
+        bringup_sent,
+        [&]() {
+          saw_in_backend = fs::exists(bringup_sent) &&
+                           is_htp_sentinel_tripped(bringup_sent);
+          return true;
+        },
+        [&]() {
+          saw_in_model = fs::exists(bringup_sent) &&
+                         is_htp_sentinel_tripped(bringup_sent);
+          return true;
+        },
+        [&]() {
+          saw_in_ctx = fs::exists(bringup_sent) &&
+                       is_htp_sentinel_tripped(bringup_sent);
+          return true;
+        },
+        &tripped_flag, &diag));
+    REQUIRE(saw_in_backend);
+    REQUIRE(saw_in_model);
+    REQUIRE(saw_in_ctx);
+    REQUIRE(!tripped_flag);
+    REQUIRE(!fs::exists(bringup_sent));
+
+    // Pre-existing uncleared sentinel blocks all 3 bring-up stages fail-closed.
+    REQUIRE(arm_htp_probe_sentinel(bringup_sent, "prior_ctx_crash"));
+    int calls = 0;
+    REQUIRE(!run_guarded_htp_bringup(
+        bringup_sent,
+        [&]() {
+          ++calls;
+          return true;
+        },
+        [&]() {
+          ++calls;
+          return true;
+        },
+        [&]() {
+          ++calls;
+          return true;
+        },
+        &tripped_flag, &diag));
+    REQUIRE(tripped_flag);
+    REQUIRE(calls == 0);
+    REQUIRE(linger_infer_reset_htp_safe_mode(bringup_dir.c_str()) == 0);
+  }
+
+  // 3e. [P3-2] Dangling symlink removal, live symlink target preservation,
+  //     exact marker restriction, and `..` path traversal rejection!
+  {
+    const fs::path sym_dir = root / "htp_symlink_dir";
+    fs::create_directories(sym_dir);
+    const fs::path sym_sent = sym_dir / ".linger_htp_probe.sentinel";
+
+    // Dangling symlink -> trips fail-closed and is cleanly unlinked by reset!
+    fs::create_symlink(sym_dir / "does_not_exist_target", sym_sent);
+    REQUIRE(fs::symlink_status(sym_sent).type() == fs::file_type::symlink);
+    REQUIRE(is_htp_sentinel_tripped(sym_sent));
+    const int before_opens = open_calls.load();
+    const auto sym_probe =
+        probe_htp_hardware(nullptr, sym_dir.c_str(), &spy_transport);
+    REQUIRE(open_calls.load() == before_opens);
+    REQUIRE(sym_probe.safe_mode_tripped);
+    REQUIRE(!sym_probe.htp_available);
+    REQUIRE(linger_infer_reset_htp_safe_mode(sym_dir.c_str()) == 0);
+    REQUIRE(fs::symlink_status(sym_sent).type() == fs::file_type::not_found);
+
+    // Live symlink -> unlinks symlink ONLY, never deletes or modifies target!
+    const fs::path victim = sym_dir / "victim.txt";
+    {
+      std::ofstream vf(victim);
+      vf << "keep-me";
+    }
+    fs::create_symlink(victim, sym_sent);
+    REQUIRE(linger_infer_reset_htp_safe_mode(sym_sent.c_str()) == 0);
+    REQUIRE(fs::symlink_status(sym_sent).type() == fs::file_type::not_found);
+    REQUIRE(fs::exists(victim));
+
+    // Arbitrary non-canonical *.sentinel file is NOT deleted by reset!
+    const fs::path arbitrary = sym_dir / "unrelated.sentinel";
+    {
+      std::ofstream af(arbitrary);
+      af << "keep-unrelated";
+    }
+    REQUIRE(linger_infer_reset_htp_safe_mode(arbitrary.c_str()) == 0);
+    REQUIRE(fs::exists(arbitrary));
+
+    // Path traversal (`..`) rejected cleanly by reset and sentinel resolution!
+    const std::string traversal = (sym_dir / ".." / "htp_symlink_dir").string();
+    REQUIRE(linger_infer_reset_htp_safe_mode(traversal.c_str()) == -1);
+    REQUIRE(resolve_htp_sentinel_path(traversal.c_str(), nullptr).empty());
+  }
+
+  // 4. [P2-3] Dynamic ADSP_LIBRARY_PATH preservation, `;` injection rejection,
+  //    and explicit GGML_HEXAGON_* user override preservation!
+  const fs::path resolved = resolve_htp_skel_dir(htp_dir.c_str());
+  REQUIRE(!resolved.empty());
+  const std::string adsp = build_adsp_library_path(resolved);
+  REQUIRE(adsp.rfind(resolved.string() + ";", 0) == 0);
+  REQUIRE(adsp.find("/vendor/lib/rfsa/adsp") != std::string::npos);
+  const auto plugin_cands =
+      candidate_hexagon_plugin_paths(htp_dir.c_str(), nullptr);
+  REQUIRE(!plugin_cands.empty());
+  REQUIRE(plugin_cands.back() == "libggml-hexagon.so");
+
+  {
+    auto save_env = [](const char *k) -> std::pair<bool, std::string> {
+      const char *v = std::getenv(k);
+      return v ? std::make_pair(true, std::string(v))
+               : std::make_pair(false, std::string());
+    };
+    auto restore_env = [](const char *k,
+                          const std::pair<bool, std::string> &saved) {
+      if (saved.first)
+        ::setenv(k, saved.second.c_str(), 1);
+      else
+        ::unsetenv(k);
+    };
+    const auto s_adsp = save_env("ADSP_LIBRARY_PATH");
+    const auto s_cdsp = save_env("CDSP_LIBRARY_PATH");
+    const auto s_cdsp1 = save_env("CDSP1_LIBRARY_PATH");
+    const auto s_libhtp = save_env("GGML_HEXAGON_LIBHTP_DIR");
+    const auto s_devs = save_env("GGML_HEXAGON_DEVICES");
+    const auto s_dma64 = save_env("GGML_HEXAGON_DMA64");
+    const auto s_hostbuf = save_env("GGML_HEXAGON_HOSTBUF");
+    const auto s_vmem = save_env("GGML_HEXAGON_VMEM");
+
+    // Existing custom entries in ADSP_LIBRARY_PATH are preserved without dups.
+    ::setenv("ADSP_LIBRARY_PATH", "/custom/oem/dsp;/vendor/dsp/cdsp", 1);
+    ::setenv("CDSP_LIBRARY_PATH", "/custom/cdsp/extra", 1);
+    REQUIRE(apply_htp_library_search_env(resolved));
+    const std::string merged_adsp = std::getenv("ADSP_LIBRARY_PATH");
+    REQUIRE(merged_adsp.rfind(resolved.string() + ";", 0) == 0);
+    REQUIRE(merged_adsp.find("/custom/oem/dsp") != std::string::npos);
+    const size_t first_cdsp = merged_adsp.find("/vendor/dsp/cdsp");
+    REQUIRE(first_cdsp != std::string::npos);
+    REQUIRE(merged_adsp.find("/vendor/dsp/cdsp", first_cdsp + 1) ==
+            std::string::npos);
+    const std::string merged_cdsp = std::getenv("CDSP_LIBRARY_PATH");
+    REQUIRE(merged_cdsp.find("/custom/cdsp/extra") != std::string::npos);
+
+    // `;` and control chars in skel_dir are strictly rejected without mutation!
+    REQUIRE(!is_valid_htp_search_dir(fs::path("/tmp/bad;inject")));
+    REQUIRE(!is_valid_htp_search_dir(fs::path("/tmp/bad\ninject")));
+    REQUIRE(!apply_htp_library_search_env(fs::path("/tmp/bad;inject")));
+    REQUIRE(!apply_htp_library_search_env(fs::path("/tmp/bad\rinject")));
+    REQUIRE(std::string(std::getenv("ADSP_LIBRARY_PATH")) == merged_adsp);
+    REQUIRE(std::string(std::getenv("GGML_HEXAGON_LIBHTP_DIR")) ==
+            resolved.string());
+
+    // Explicit GGML_HEXAGON_* user overrides are preserved by partition env!
+    HtpPartitionInput ov_in{};
+    ov_in.arch_version = 81;
+    ov_in.model_weight_bytes = 6800ull * 1024ull * 1024ull;
+    ov_in.context_tokens = 8192;
+    ov_in.engram_cpu_offload = true;
+    const auto ov_plan = plan_htp_session_partition(ov_in);
+    REQUIRE(ov_plan.session_count == 3);
+    REQUIRE(ov_plan.enable_dma64);
+    REQUIRE(!ov_plan.enable_hostbuf);
+    REQUIRE(ov_plan.recommended_vmem_mb == 3200);
+
+    ::setenv("GGML_HEXAGON_DEVICES", "HTP0:0,HTP0:1", 1);
+    ::setenv("GGML_HEXAGON_DMA64", "0", 1);
+    ::setenv("GGML_HEXAGON_HOSTBUF", "1", 1);
+    ::setenv("GGML_HEXAGON_VMEM", "2048M", 1);
+    apply_htp_partition_env(ov_plan);
+    REQUIRE(std::string(std::getenv("GGML_HEXAGON_DEVICES")) == "HTP0:0,HTP0:1");
+    REQUIRE(std::string(std::getenv("GGML_HEXAGON_DMA64")) == "0");
+    REQUIRE(std::string(std::getenv("GGML_HEXAGON_HOSTBUF")) == "1");
+    REQUIRE(std::string(std::getenv("GGML_HEXAGON_VMEM")) == "2048M");
+
+    // When unset, planner populates GGML_HEXAGON_* including GGML_HEXAGON_VMEM!
+    ::unsetenv("GGML_HEXAGON_DEVICES");
+    ::unsetenv("GGML_HEXAGON_DMA64");
+    ::unsetenv("GGML_HEXAGON_HOSTBUF");
+    ::unsetenv("GGML_HEXAGON_VMEM");
+    apply_htp_partition_env(ov_plan);
+    REQUIRE(std::string(std::getenv("GGML_HEXAGON_DEVICES")) ==
+            "HTP0:0,HTP0:1,HTP0:2");
+    REQUIRE(std::string(std::getenv("GGML_HEXAGON_DMA64")) == "1");
+    REQUIRE(std::string(std::getenv("GGML_HEXAGON_HOSTBUF")) == "0");
+    REQUIRE(std::string(std::getenv("GGML_HEXAGON_VMEM")) == "3200M");
+
+    restore_env("ADSP_LIBRARY_PATH", s_adsp);
+    restore_env("CDSP_LIBRARY_PATH", s_cdsp);
+    restore_env("CDSP1_LIBRARY_PATH", s_cdsp1);
+    restore_env("GGML_HEXAGON_LIBHTP_DIR", s_libhtp);
+    restore_env("GGML_HEXAGON_DEVICES", s_devs);
+    restore_env("GGML_HEXAGON_DMA64", s_dma64);
+    restore_env("GGML_HEXAGON_HOSTBUF", s_hostbuf);
+    restore_env("GGML_HEXAGON_VMEM", s_vmem);
+  }
+
+  // 5. [P1-2] Multi-HTP session partitioning enforcing real upstream per-session
+  //    PD VA limits (3000 MiB v73 / 3200 MiB v75+, up to 16 sessions) & fallback
+  {
+    REQUIRE(kHtpMaxSessions == 16u);
+    REQUIRE(kHtpPdVaLimitV73Bytes == 3000ull * 1024ull * 1024ull);
+    REQUIRE(kHtpPdVaLimitV75PlusBytes == 3200ull * 1024ull * 1024ull);
+
+    // Small 1.5 GiB model on v79 -> 1 session
+    HtpPartitionInput small_in{};
+    small_in.arch_version = 79;
+    small_in.model_weight_bytes = 1536ull * 1024ull * 1024ull;
+    small_in.context_tokens = 4096;
+    small_in.kv_quant = LINGER_KV_Q8_0;
+    const auto p_small = plan_htp_session_partition(small_in);
+    REQUIRE(p_small.session_count == 1);
+    REQUIRE(p_small.devices_spec == "HTP0:0");
+    REQUIRE(p_small.recommended_vmem_mb == 3200);
+    REQUIRE(p_small.enable_hostbuf);
+    REQUIRE(!p_small.enable_dma64);
+    REQUIRE(p_small.weights_within_pd_limit);
+    REQUIRE(p_small.fallback_reason.empty());
+
+    // Large 4.2 GiB model on v79 (8 Elite) -> 2 sessions (HTP0:0,HTP0:1)
+    HtpPartitionInput large_in{};
+    large_in.arch_version = 79;
+    large_in.model_weight_bytes = 4300ull * 1024ull * 1024ull;
+    large_in.context_tokens = 8192;
+    large_in.kv_quant = LINGER_KV_Q8_0;
+    const auto p_large = plan_htp_session_partition(large_in);
+    REQUIRE(p_large.session_count == 2);
+    REQUIRE(p_large.devices_spec == "HTP0:0,HTP0:1");
+    REQUIRE(!p_large.enable_hostbuf);
+    REQUIRE(p_large.estimated_per_session_bytes <= kHtpPdVaLimitV75PlusBytes);
+    REQUIRE(p_large.weights_within_pd_limit);
+
+    // Large 6.8 GiB model + 512 MiB KV (7312 MiB) on v81 -> 3 sessions + DMA64
+    HtpPartitionInput xl_in = large_in;
+    xl_in.arch_version = 81;
+    xl_in.model_weight_bytes = 6800ull * 1024ull * 1024ull;
+    xl_in.engram_cpu_offload = true;
+    const auto p_xl = plan_htp_session_partition(xl_in);
+    REQUIRE(p_xl.session_count == 3);
+    REQUIRE(p_xl.devices_spec == "HTP0:0,HTP0:1,HTP0:2");
+    REQUIRE(p_xl.enable_dma64);
+    REQUIRE(!p_xl.enable_hostbuf);
+    REQUIRE(p_xl.estimated_per_session_bytes <= kHtpPdVaLimitV75PlusBytes);
+    REQUIRE(p_xl.weights_within_pd_limit);
+
+    // 7.4 GiB model + 512 MiB KV (7912 MiB) on v85 -> 4 sessions + DMA64
+    HtpPartitionInput xxl_in = large_in;
+    xxl_in.arch_version = 85;
+    xxl_in.model_weight_bytes = 7400ull * 1024ull * 1024ull;
+    const auto p_xxl = plan_htp_session_partition(xxl_in);
+    REQUIRE(p_xxl.session_count == 4);
+    REQUIRE(p_xxl.devices_spec == "HTP0:0,HTP0:1,HTP0:2,HTP0:3");
+    REQUIRE(p_xxl.enable_dma64);
+    REQUIRE(p_xxl.estimated_per_session_bytes <= kHtpPdVaLimitV75PlusBytes);
+    REQUIRE(p_xxl.weights_within_pd_limit);
+
+    // 20B/35B-class multi-session scaling BEYOND 4 sessions (up to 16)!
+    HtpPartitionInput m20b_in = xl_in;
+    m20b_in.model_weight_bytes = 14336ull * 1024ull * 1024ull;  // 14 GiB + 512 MiB KV
+    const auto p_20b = plan_htp_session_partition(m20b_in);
+    REQUIRE(p_20b.session_count == 6);
+    REQUIRE(p_20b.devices_spec == "HTP0:0,HTP0:1,HTP0:2,HTP0:3,HTP0:4,HTP0:5");
+    REQUIRE(p_20b.estimated_per_session_bytes <= kHtpPdVaLimitV75PlusBytes);
+    REQUIRE(p_20b.weights_within_pd_limit);
+
+    HtpPartitionInput m35b_in = xl_in;
+    m35b_in.model_weight_bytes = 22528ull * 1024ull * 1024ull;  // 22 GiB + 512 MiB KV
+    const auto p_35b = plan_htp_session_partition(m35b_in);
+    REQUIRE(p_35b.session_count == 9);
+    REQUIRE(p_35b.estimated_per_session_bytes <= kHtpPdVaLimitV75PlusBytes);
+    REQUIRE(p_35b.weights_within_pd_limit);
+
+    // Capped at 4 sessions on 14 GiB overflows 3200 MiB/session -> safe fallback!
+    HtpPartitionInput capped4 = m20b_in;
+    capped4.max_sessions_cap = 4;
+    const auto p_capped4 = plan_htp_session_partition(capped4);
+    REQUIRE(p_capped4.session_count == 4);
+    REQUIRE(p_capped4.estimated_per_session_bytes > kHtpPdVaLimitV75PlusBytes);
+    REQUIRE(!p_capped4.weights_within_pd_limit);
+    REQUIRE(!p_capped4.uses_dynamic_vmem_paging);
+    REQUIRE(!p_capped4.fallback_reason.empty());
+
+    // Oversized 55 GiB model exceeds even 16 * 3200 MiB -> safe fallback!
+    HtpPartitionInput huge_in = xl_in;
+    huge_in.model_weight_bytes = 56320ull * 1024ull * 1024ull;
+    const auto p_huge = plan_htp_session_partition(huge_in);
+    REQUIRE(p_huge.session_count == 16);
+    REQUIRE(!p_huge.weights_within_pd_limit);
+    REQUIRE(!p_huge.fallback_reason.empty());
+    HtpProbeResult ok_probe{};
+    ok_probe.htp_available = true;
+    ok_probe.skel_present = true;
+    ok_probe.arch_version = 81;
+    std::string fb_reason;
+    REQUIRE(can_use_htp_for_model(ok_probe, p_20b, &fb_reason));
+    REQUIRE(!can_use_htp_for_model(ok_probe, p_huge, &fb_reason));
+    REQUIRE(fb_reason.find("htp_pd_va_limit_exceeded") != std::string::npos);
+
+    // Android v73 (8 Gen 3): 3000 MiB real single-session ceiling!
+    // 2500 MiB + 256 MiB KV (2756 MiB <= 3000 MiB) fits with dynamic vmem paging.
+    HtpPartitionInput v73_fit{};
+    v73_fit.arch_version = 73;
+    v73_fit.is_android = true;
+    v73_fit.model_weight_bytes = 2500ull * 1024ull * 1024ull;
+    v73_fit.context_tokens = 4096;
+    const auto p_v73_fit = plan_htp_session_partition(v73_fit);
+    REQUIRE(p_v73_fit.session_count == 1);
+    REQUIRE(p_v73_fit.recommended_vmem_mb == 3000);
+    REQUIRE(p_v73_fit.per_session_va_limit_bytes == kHtpPdVaLimitV73Bytes);
+    REQUIRE(p_v73_fit.weights_within_pd_limit);
+    REQUIRE(p_v73_fit.uses_dynamic_vmem_paging);
+
+    // 4.2 GiB + 512 MiB KV on Android v73 exceeds 3000 MiB -> NEVER forced true!
+    HtpPartitionInput v73_over = large_in;
+    v73_over.arch_version = 73;
+    v73_over.is_android = true;
+    const auto p_v73_over = plan_htp_session_partition(v73_over);
+    REQUIRE(p_v73_over.session_count == 1);
+    REQUIRE(p_v73_over.devices_spec == "HTP0:0");
+    REQUIRE(!p_v73_over.weights_within_pd_limit);
+    REQUIRE(!p_v73_over.uses_dynamic_vmem_paging);
+    REQUIRE(!p_v73_over.fallback_reason.empty());
+    REQUIRE(!can_use_htp_for_model(ok_probe, p_v73_over, &fb_reason));
+
+    // Native quant support check (Q4_0=2, Q8_0=8, IQ4_NL=20)
+    REQUIRE(is_htp_native_weight_ggml_type(2));
+    REQUIRE(is_htp_native_weight_ggml_type(8));
+    REQUIRE(is_htp_native_weight_ggml_type(20));
+    REQUIRE(!is_htp_native_weight_ggml_type(999));
+
+    // Speculative handoff on multi-session HTP keeps external draft off HTP
+    const auto handoff =
+        plan_htp_speculative_handoff(LINGER_SPECULATIVE_MTP, false, p_large);
+    REQUIRE(handoff.effective_mode == LINGER_SPECULATIVE_MTP);
+    REQUIRE(handoff.max_draft_tokens == 4);
+    REQUIRE(handoff.keep_draft_off_htp);
+    const auto df_handoff =
+        plan_htp_speculative_handoff(LINGER_SPECULATIVE_NGRAM, true, p_small);
+    REQUIRE(df_handoff.dflash2_deferred_to_ngram);
+    REQUIRE(!df_handoff.keep_draft_off_htp);
+  }
+
+  // 6. DSP 10-second watchdog chunked submission guard + adaptive throttling
+  {
+    HtpWatchdogConfig wcfg{};
+    wcfg.arch_version = 79;
+    wcfg.model_weight_bytes = 4300ull * 1024ull * 1024ull;
+    wcfg.context_tokens = 16384;
+    wcfg.max_batch_tokens = 512;
+    const auto plan = plan_htp_watchdog_prefill_chunks(wcfg, 4096);
+    REQUIRE(plan.chunk_tokens <= 64);
+    REQUIRE(plan.target_chunk_budget_ms == 3500);
+    size_t covered = 0;
+    for (const auto &ch : plan.chunks) {
+      REQUIRE(ch.start_token == covered);
+      REQUIRE(ch.token_count > 0 && ch.token_count <= plan.chunk_tokens);
+      covered += ch.token_count;
+    }
+    REQUIRE(covered == 4096);
+
+    HtpWatchdogConfig fast_cfg{};
+    fast_cfg.arch_version = 81;
+    fast_cfg.context_tokens = 4096;
+    fast_cfg.max_batch_tokens = 512;
+    HtpWatchdogGuard guard(fast_cfg);
+    REQUIRE(guard.current_chunk_tokens() == 256);
+    guard.record_chunk_elapsed_ms(800, 256);  // fast -> no throttle
+    REQUIRE(guard.current_chunk_tokens() == 256);
+    REQUIRE(guard.throttle_events() == 0);
+    guard.record_chunk_elapsed_ms(4000, 256);  // exceeds 3.5s budget -> halve
+    REQUIRE(guard.current_chunk_tokens() == 128);
+    REQUIRE(guard.throttle_events() == 1);
+    REQUIRE(!guard.watchdog_trip_risk());
+    guard.record_chunk_elapsed_ms(8500, 128);  // >= 80% of 10s kill -> min + risk
+    REQUIRE(guard.current_chunk_tokens() == 16);
+    REQUIRE(guard.watchdog_trip_risk());
+  }
+
+  // 7. C-ABI v1/v2/v3 create + load_model backward compatibility with poisoned
+  //    trailing padding on v1/v2 LingerEngineConfig
+  {
+    alignas(LingerEngineConfig)
+        uint8_t raw_v2_cfg[sizeof(LingerEngineConfigV1)];
+    std::memset(raw_v2_cfg, 0xCC, sizeof(raw_v2_cfg));
+    LingerEngineConfigV1 c_v2{};
+    c_v2.struct_size = sizeof(LingerEngineConfigV1);
+    c_v2.abi_version = LINGER_INFER_ABI_VERSION_V2;
+    c_v2.max_context_tokens = 512;
+    c_v2.kv_cache_dir = root.c_str();
+    c_v2.use_mmap = 1;
+    std::memcpy(raw_v2_cfg, &c_v2, LINGER_INFER_ENGINE_CONFIG_V2_MIN_SIZE);
+    LingerEngineHandle *hv2 = nullptr;
+    char err[256]{};
+    REQUIRE(linger_infer_create(
+                reinterpret_cast<const LingerEngineConfig *>(raw_v2_cfg), &hv2,
+                err, sizeof(err)) == 0 &&
+            hv2 != nullptr);
+    linger_infer_destroy(hv2);
+
+    // v3 create with explicit htp_runtime_dir
+    LingerEngineConfig c_v3{};
+    c_v3.struct_size = LINGER_INFER_ENGINE_CONFIG_MIN_SIZE;
+    c_v3.abi_version = LINGER_INFER_ABI_VERSION;
+    c_v3.max_context_tokens = 512;
+    c_v3.kv_cache_dir = root.c_str();
+    c_v3.htp_runtime_dir = htp_dir.c_str();
+    c_v3.use_mmap = 1;
+    LingerEngineHandle *hv3 = nullptr;
+    REQUIRE(linger_infer_create(&c_v3, &hv3, err, sizeof(err)) == 0 &&
+            hv3 != nullptr);
+
+#if !defined(LINGER_WITH_LLAMA)
+    // [P2-3 & P3-4] Verify CPU and Vulkan loads NEVER mutate HTP env vars and
+    // perform 0 HTP probes; AUTO load with skel dir probes HTP at most once!
+    {
+      const fs::path dummy_model = root / "htp_probe_dedup_model.gguf";
+      {
+        std::ofstream mf(dummy_model, std::ios::binary);
+        mf << "GGUFdummy";
+      }
+      const char *orig_adsp = std::getenv("ADSP_LIBRARY_PATH");
+      const std::string saved_adsp = orig_adsp ? orig_adsp : "";
+      ::setenv("ADSP_LIBRARY_PATH", "/keep/untouched", 1);
+
+      LingerLoadModelParams lp{};
+      lp.struct_size = LINGER_INFER_LOAD_MODEL_PARAMS_MIN_SIZE;
+      lp.abi_version = LINGER_INFER_ABI_VERSION;
+      lp.primary_path = dummy_model.c_str();
+      lp.htp_runtime_dir = htp_dir.c_str();
+      lp.max_context_tokens = 512;
+
+      LingerLoadModelResult lr{};
+      lr.struct_size = LINGER_INFER_LOAD_MODEL_RESULT_MIN_SIZE;
+      lr.abi_version = LINGER_INFER_ABI_VERSION;
+
+      lp.accelerator = LINGER_ACCELERATOR_CPU;
+      const uint64_t c0 = htp_probe_invocation_count();
+      REQUIRE(linger_infer_load_model(hv3, &lp, &lr, err, sizeof(err)) == 0);
+      REQUIRE(htp_probe_invocation_count() == c0);
+      REQUIRE(std::string(std::getenv("ADSP_LIBRARY_PATH")) ==
+              "/keep/untouched");
+
+      lp.accelerator = LINGER_ACCELERATOR_GPU_VULKAN;
+      const uint64_t c1 = htp_probe_invocation_count();
+      REQUIRE(linger_infer_load_model(hv3, &lp, &lr, err, sizeof(err)) == 0);
+      REQUIRE(htp_probe_invocation_count() == c1);
+      REQUIRE(std::string(std::getenv("ADSP_LIBRARY_PATH")) ==
+              "/keep/untouched");
+
+      // AUTO with valid skel dir probes HTP AT MOST ONCE (not 2 or 3 times!)
+      lp.accelerator = LINGER_ACCELERATOR_AUTO;
+      const uint64_t c2 = htp_probe_invocation_count();
+      REQUIRE(linger_infer_load_model(hv3, &lp, &lr, err, sizeof(err)) == 0);
+      REQUIRE(htp_probe_invocation_count() - c2 == 1u);
+
+      if (orig_adsp)
+        ::setenv("ADSP_LIBRARY_PATH", saved_adsp.c_str(), 1);
+      else
+        ::unsetenv("ADSP_LIBRARY_PATH");
+    }
+#endif
+    linger_infer_destroy(hv3);
+  }
+}
+
 void test_speculative_p16_p17_p21_and_lossless(const fs::path &root) {
   (void)root;
   using namespace linger::speculative;
@@ -2041,9 +3368,11 @@ int main() {
   test_les_strict_lossless_and_p13_async_teardown(root);
   test_elastic_cache_budget_p22_race_and_multithreaded_stress(root);
   test_engram_ple_and_p11_p12_p34_overflows(root);
+  test_engram_iq4_nl_and_stress(root);
+  test_hexagon_htp_fastrpc_circuit_breaker_and_stability(root);
   test_speculative_p16_p17_p21_and_lossless(root);
 
   fs::remove_all(root);
-  std::puts("ALL LINGER v0.2.0 R2 ENGINE & REGRESSION TESTS PASSED");
+  std::puts("ALL LINGER v0.3.0 ENGINE, IQ4_NL & HEXAGON HTP TESTS PASSED");
   return 0;
 }

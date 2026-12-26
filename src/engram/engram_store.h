@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -12,6 +13,15 @@
 
 namespace linger::engram {
 
+// Exact 16-entry non-linear quantization table from upstream MIT llama.cpp
+// `ggml/src/ggml-common.h` (`kvalues_iq4nl`, ggml_type=20, QK4_NL=32).
+inline constexpr std::uint32_t kGgmlTypeIq4Nl = 20u;
+inline constexpr std::uint32_t kQk4Nl = 32u;
+inline constexpr std::size_t kBlockIq4NlBytes = 18u;  // 2B fp16 d + 16B qs
+inline constexpr std::array<std::int8_t, 16> kValuesIq4Nl = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89,  113};
+
 struct EngramStats {
   std::uint64_t n_rows = 0;
   std::uint32_t row_dim = 0;
@@ -23,14 +33,22 @@ struct EngramStats {
   std::uint64_t lookups = 0;
   std::uint64_t cache_hits = 0;
   std::uint64_t page_evictions = 0;
+  std::uint64_t prefetches = 0;
   bool using_mmap = false;
   bool is_gguf_backing = false;
 };
 
-// CPU-only lazy demand lookup store for Qwen4 20B Engram / per_layer_token_embd
-// (--ple) tables stored on UFS flash. Enforces a strict residency watermark
-// using MADV_RANDOM + MADV_DONTNEED page eviction (or bounded pread row cache)
-// so large 11-13 GB tables never crowd GPU VRAM or active MoE/KV RAM.
+// Standalone bounds-checked row dequantizer supporting F32 (0), F16 (1),
+// Q4_0 (2), Q8_0 (8), IQ4_NL (20), and BF16 (30) with zero-UB byte loads.
+bool dequantize_engram_row(std::uint32_t ggml_type, const std::uint8_t *raw,
+                           std::size_t raw_bytes, std::uint32_t row_dim,
+                           std::vector<float> &out);
+
+// CPU-only lazy demand lookup store for Qwen4 20B / 35B-A3B Engram
+// (`per_layer_token_embd.weight`, including Unsloth Split-2 `IQ4_NL`
+// `ggml_type=20`) tables stored on UFS flash. Enforces a strict residency
+// watermark using MADV_RANDOM + MADV_DONTNEED page eviction (or bounded pread
+// row cache) so large 11-13 GB tables never crowd GPU/HTP VA or MoE/KV RAM.
 class EngramOffloadStore {
 public:
   EngramOffloadStore() = default;
@@ -39,8 +57,8 @@ public:
   EngramOffloadStore(const EngramOffloadStore &) = delete;
   EngramOffloadStore &operator=(const EngramOffloadStore &) = delete;
 
-  // Opens either a GGUF file containing a PLE/Engram embedding tensor OR a
-  // companion LENGRAM1 binary table file.
+  // Opens either a GGUF file (or auto-discovered split shard) containing a
+  // PLE/Engram embedding tensor OR a companion LENGRAM1 binary table file.
   bool open(const std::filesystem::path &path, std::uint64_t max_resident_bytes,
             bool use_mmap, std::string &error);
   void close();
@@ -56,6 +74,14 @@ public:
   bool lookup_ngram(const std::uint32_t *tokens, std::size_t token_count,
                     std::uint32_t layer_id, std::vector<float> &out_f32,
                     std::string *error = nullptr);
+
+  // Bounded UFS prefetch hint for upcoming rows (MADV_WILLNEED for mmap or
+  // bounded cache warmup for pread). Returns number of valid rows prefetched.
+  std::size_t prefetch_rows(const std::uint64_t *row_ids, std::size_t count);
+
+  // Prefetches the sparse n-gram row for `(tokens, layer_id)` ahead of use.
+  bool prefetch_ngram(const std::uint32_t *tokens, std::size_t token_count,
+                      std::uint32_t layer_id);
 
   // Immediately drops resident mapped pages (MADV_DONTNEED) and clears row
   // cache (called from linger_infer_park_expert_memory / trim_memory).
@@ -113,6 +139,7 @@ private:
   std::uint64_t lookups_ = 0;
   std::uint64_t cache_hits_ = 0;
   std::uint64_t page_evictions_ = 0;
+  std::uint64_t prefetches_ = 0;
 };
 
 } // namespace linger::engram

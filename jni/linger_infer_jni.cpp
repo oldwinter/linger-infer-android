@@ -117,6 +117,32 @@ uint64_t session_key(std::string_view value) {
   return hash;
 }
 
+std::string format_probe_json(const LingerHardwareProbeResult &result) {
+  return "{\"cpu_isa\":\"" + json_escape(result.cpu_isa) +
+         "\",\"vulkan_device\":\"" + json_escape(result.vulkan_device_name) +
+         "\",\"vulkan_available\":" +
+         std::to_string(result.vulkan_available ? 1 : 0) +
+         ",\"vulkan_blacklisted\":" +
+         std::to_string(result.vulkan_blacklisted ? 1 : 0) +
+         ",\"recommended_cpu_threads\":" +
+         std::to_string(result.recommended_cpu_threads) +
+         ",\"active_backend\":\"" + json_escape(result.active_backend) +
+         "\",\"htp_available\":" +
+         std::to_string(result.htp_available ? 1 : 0) +
+         ",\"htp_safe_mode_tripped\":" +
+         std::string(result.htp_safe_mode_tripped ? "true" : "false") +
+         ",\"htp_arch_detected\":\"" +
+         json_escape(result.htp_arch_detected) +
+         "\",\"htp_soc_name\":\"" + json_escape(result.htp_soc_name) +
+         "\",\"htp_vtcm_mb\":" + std::to_string(result.htp_vtcm_mb) +
+         ",\"htp_hvx_count\":" + std::to_string(result.htp_hvx_count) +
+         ",\"htp_dma64_supported\":" +
+         std::string(result.htp_dma64_supported ? "true" : "false") +
+         ",\"htp_multi_session_supported\":" +
+         std::string(result.htp_multi_session_supported ? "true" : "false") +
+         "}";
+}
+
 struct CallbackState {
   JavaVM *vm = nullptr;
   jobject callback = nullptr;
@@ -327,16 +353,41 @@ Java_dev_oldwinter_lingerx_ondevice_nativebridge_LingerInferNative_probeHardware
     return nullptr;
   }
 
-  const std::string json = "{\"cpu_isa\":\"" + json_escape(result.cpu_isa) +
-                           "\",\"vulkan_device\":\"" +
-                           json_escape(result.vulkan_device_name) +
-                           "\",\"vulkan_available\":" +
-                           std::to_string(result.vulkan_available ? 1 : 0) +
-                           ",\"vulkan_blacklisted\":" +
-                           std::to_string(result.vulkan_blacklisted ? 1 : 0) +
-                           ",\"recommended_cpu_threads\":" +
-                           std::to_string(result.recommended_cpu_threads) + "}";
-  return new_java_string(env, json);
+  return new_java_string(env, format_probe_json(result));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_oldwinter_lingerx_ondevice_nativebridge_LingerInferNative_probeHardwareV3(
+    JNIEnv *env, jclass, jstring blacklist, jstring htp_runtime_dir) {
+  std::string path;
+  std::string htp_dir;
+  if (!get_string(env, blacklist, path) ||
+      !get_string(env, htp_runtime_dir, htp_dir)) {
+    return nullptr;
+  }
+
+  LingerHardwareProbeResult result{};
+  result.struct_size = sizeof(result);
+  result.abi_version = LINGER_INFER_ABI_VERSION;
+  if (linger_infer_probe_hardware_ex(
+          path.empty() ? nullptr : path.c_str(),
+          htp_dir.empty() ? nullptr : htp_dir.c_str(), &result) != 0) {
+    throw_error(env, "hardware probe v3 failed");
+    return nullptr;
+  }
+
+  return new_java_string(env, format_probe_json(result));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_oldwinter_lingerx_ondevice_nativebridge_LingerInferNative_resetHtpSafeMode(
+    JNIEnv *env, jclass, jstring htp_runtime_dir) {
+  std::string htp_dir;
+  if (!get_string(env, htp_runtime_dir, htp_dir)) {
+    return -1;
+  }
+  return linger_infer_reset_htp_safe_mode(htp_dir.empty() ? nullptr
+                                                          : htp_dir.c_str());
 }
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -356,6 +407,39 @@ Java_dev_oldwinter_lingerx_ondevice_nativebridge_LingerInferNative_create(
   config.blacklist_path =
       blacklist_path.empty() ? nullptr : blacklist_path.c_str();
   config.kv_cache_quant = LINGER_KV_Q8_0;
+
+  LingerEngineHandle *handle = nullptr;
+  char error[512]{};
+  const int result =
+      linger_infer_create(&config, &handle, error, sizeof(error));
+  if (result != 0) {
+    throw_error(env, error);
+    return 0;
+  }
+  return reinterpret_cast<jlong>(handle);
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_dev_oldwinter_lingerx_ondevice_nativebridge_LingerInferNative_createV3(
+    JNIEnv *env, jclass, jstring cache, jstring blacklist,
+    jstring htp_runtime_dir) {
+  std::string cache_path;
+  std::string blacklist_path;
+  std::string htp_dir;
+  if (!get_string(env, cache, cache_path) ||
+      !get_string(env, blacklist, blacklist_path) ||
+      !get_string(env, htp_runtime_dir, htp_dir)) {
+    return 0;
+  }
+
+  LingerEngineConfig config{};
+  config.struct_size = sizeof(config);
+  config.abi_version = LINGER_INFER_ABI_VERSION;
+  config.kv_cache_dir = cache_path.empty() ? nullptr : cache_path.c_str();
+  config.blacklist_path =
+      blacklist_path.empty() ? nullptr : blacklist_path.c_str();
+  config.kv_cache_quant = LINGER_KV_Q8_0;
+  config.htp_runtime_dir = htp_dir.empty() ? nullptr : htp_dir.c_str();
 
   LingerEngineHandle *handle = nullptr;
   char error[512]{};

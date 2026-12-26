@@ -83,14 +83,15 @@ const char *spec_name(LingerSpeculativeMode mode) {
 
 void print_usage() {
   std::puts(
-      "usage: linger-infer-bench --model MODEL [--preset minicpm5-15b|qwen4-35b-a3b]\n"
-      "  [--prompt TEXT] [--threads N] [--backend auto|cpu|vulkan]\n"
+      "usage: linger-infer-bench --model MODEL [--preset minicpm5-15b|qwen4-35b-a3b|snapdragon-8g3|snapdragon-8-elite|snapdragon-8-elite-gen5]\n"
+      "  [--prompt TEXT] [--threads N] [--backend auto|cpu|vulkan|htp]\n"
       "  [--kv-quant f16|q8_0|q4_0] [--max-tokens N] [--ctx N]\n"
-      "  [--mmproj PATH] [--blacklist PATH] [--family HINT]\n"
+      "  [--mmproj PATH] [--blacklist PATH] [--htp-runtime-dir DIR] [--family HINT]\n"
       "  [--thinking none|low|medium|high] [--temperature F] [--top-p F]\n"
       "  [--experts-dir DIR] [--engram-ple PATH] [--draft PATH]\n"
       "  [--ram-budget-mb N] [--speculative auto|none|ngram|draft|mtp|dflash2]\n"
-      "  [--park-test-mb N] [--verify-lossless] [--json-out PATH] [--dry-run]");
+      "  [--park-test-mb N] [--verify-lossless] [--probe-hardware]\n"
+      "  [--reset-htp-safe-mode] [--json-out PATH] [--dry-run]");
 }
 
 void append_text_chunk(const char *text, size_t length, void *user) {
@@ -105,6 +106,7 @@ int main(int argc, char **argv) {
   std::string prompt = "benchmark";
   std::string mmproj;
   std::string blacklist;
+  std::string htp_runtime_dir;
   std::string experts_dir;
   std::string engram_ple;
   std::string draft_path;
@@ -117,10 +119,13 @@ int main(int argc, char **argv) {
   uint32_t park_test_mb = 0;
   bool run_park_test = false;
   bool verify_lossless = false;
+  bool probe_hardware_only = false;
+  bool reset_htp_safe_mode_only = false;
   bool dry_run = false;
   bool temperature_set = false;
   bool ram_budget_set = false;
   bool spec_set = false;
+  bool backend_set = false;
   float temperature = 0.6f;
   float top_p = 0.9f;
   LingerAccelerator accelerator = LINGER_ACCELERATOR_AUTO;
@@ -134,7 +139,9 @@ int main(int argc, char **argv) {
       model = require_value(index, argc, argv, "--model");
     } else if (option == "--preset") {
       preset = require_value(index, argc, argv, "--preset");
-      if (preset != "minicpm5-15b" && preset != "qwen4-35b-a3b") {
+      if (preset != "minicpm5-15b" && preset != "qwen4-35b-a3b" &&
+          preset != "snapdragon-8g3" && preset != "snapdragon-8-elite" &&
+          preset != "snapdragon-8-elite-gen5") {
         std::fprintf(stderr, "unknown --preset: %s\n", preset.c_str());
         return 64;
       }
@@ -145,12 +152,15 @@ int main(int argc, char **argv) {
                            "--threads");
     } else if (option == "--backend") {
       const std::string value = require_value(index, argc, argv, "--backend");
+      backend_set = true;
       if (value == "auto")
         accelerator = LINGER_ACCELERATOR_AUTO;
       else if (value == "cpu")
         accelerator = LINGER_ACCELERATOR_CPU;
       else if (value == "vulkan" || value == "gpu_vulkan")
         accelerator = LINGER_ACCELERATOR_GPU_VULKAN;
+      else if (value == "htp" || value == "npu_htp" || value == "hexagon")
+        accelerator = LINGER_ACCELERATOR_NPU_HTP;
       else {
         std::fprintf(stderr, "unknown --backend: %s\n", value.c_str());
         return 64;
@@ -176,6 +186,8 @@ int main(int argc, char **argv) {
       mmproj = require_value(index, argc, argv, "--mmproj");
     } else if (option == "--blacklist") {
       blacklist = require_value(index, argc, argv, "--blacklist");
+    } else if (option == "--htp-runtime-dir") {
+      htp_runtime_dir = require_value(index, argc, argv, "--htp-runtime-dir");
     } else if (option == "--experts-dir") {
       experts_dir = require_value(index, argc, argv, "--experts-dir");
     } else if (option == "--engram-ple") {
@@ -214,6 +226,10 @@ int main(int argc, char **argv) {
       run_park_test = true;
     } else if (option == "--verify-lossless") {
       verify_lossless = true;
+    } else if (option == "--probe-hardware") {
+      probe_hardware_only = true;
+    } else if (option == "--reset-htp-safe-mode") {
+      reset_htp_safe_mode_only = true;
     } else if (option == "--family") {
       family = require_value(index, argc, argv, "--family");
     } else if (option == "--thinking") {
@@ -249,7 +265,7 @@ int main(int argc, char **argv) {
     }
   }
 
-  // Apply 12 GB Dimensity preset defaults without overriding explicit flags.
+  // Apply mobile preset defaults without overriding explicit flags.
   if (preset == "minicpm5-15b") {
     if (family.empty())
       family = "MiniCPM5-15B-A2.5B";
@@ -266,11 +282,14 @@ int main(int argc, char **argv) {
       speculative = LINGER_SPECULATIVE_AUTO;
     if (!temperature_set)
       temperature = 0.6f;
-  }
-
-  if (model.empty() && !dry_run) {
-    std::fprintf(stderr, "--model is required (or pass --dry-run)\n");
-    return 64;
+  } else if (preset == "snapdragon-8g3" || preset == "snapdragon-8-elite" ||
+             preset == "snapdragon-8-elite-gen5") {
+    if (!backend_set)
+      accelerator = LINGER_ACCELERATOR_NPU_HTP;
+    if (!ram_budget_set)
+      ram_budget_mb = 2560;
+    if (!spec_set)
+      speculative = LINGER_SPECULATIVE_AUTO;
   }
 
   auto emit_json = [&](const std::string &payload) -> int {
@@ -287,6 +306,64 @@ int main(int argc, char **argv) {
     return 0;
   };
 
+  if (reset_htp_safe_mode_only) {
+    const char *target =
+        !htp_runtime_dir.empty()
+            ? htp_runtime_dir.c_str()
+            : (!blacklist.empty() ? blacklist.c_str() : nullptr);
+    const int rc = linger_infer_reset_htp_safe_mode(target);
+    std::ostringstream oss;
+    oss << "{\"ok\":" << (rc == 0 ? "true" : "false")
+        << ",\"action\":\"reset_htp_safe_mode\""
+        << ",\"engine_version\":\"" << linger_infer_engine_version() << "\""
+        << ",\"abi_version\":" << linger_infer_abi_version() << "}";
+    const int emit_rc = emit_json(oss.str());
+    return rc == 0 ? emit_rc : 2;
+  }
+
+  if (probe_hardware_only) {
+    LingerHardwareProbeResult probe{};
+    probe.struct_size = sizeof(probe);
+    probe.abi_version = LINGER_INFER_ABI_VERSION;
+    const int rc = linger_infer_probe_hardware_ex(
+        blacklist.empty() ? nullptr : blacklist.c_str(),
+        htp_runtime_dir.empty() ? nullptr : htp_runtime_dir.c_str(), &probe);
+    if (rc != 0) {
+      std::fprintf(stderr, "hardware probe failed (%d)\n", rc);
+      return 2;
+    }
+    std::ostringstream oss;
+    oss << "{\"engine_version\":\"" << linger_infer_engine_version() << "\""
+        << ",\"abi_version\":" << linger_infer_abi_version()
+        << ",\"cpu_isa\":\"" << json_escape(probe.cpu_isa) << "\""
+        << ",\"recommended_cpu_threads\":" << probe.recommended_cpu_threads
+        << ",\"vulkan_available\":" << (probe.vulkan_available ? "true" : "false")
+        << ",\"vulkan_blacklisted\":"
+        << (probe.vulkan_blacklisted ? "true" : "false")
+        << ",\"vulkan_device\":\"" << json_escape(probe.vulkan_device_name)
+        << "\""
+        << ",\"htp_available\":" << (probe.htp_available ? "true" : "false")
+        << ",\"htp_safe_mode_tripped\":"
+        << (probe.htp_safe_mode_tripped ? "true" : "false")
+        << ",\"htp_arch_detected\":\"" << json_escape(probe.htp_arch_detected)
+        << "\""
+        << ",\"htp_soc_name\":\"" << json_escape(probe.htp_soc_name) << "\""
+        << ",\"htp_vtcm_mb\":" << probe.htp_vtcm_mb
+        << ",\"htp_hvx_count\":" << probe.htp_hvx_count
+        << ",\"htp_dma64_supported\":"
+        << (probe.htp_dma64_supported ? "true" : "false")
+        << ",\"htp_multi_session_supported\":"
+        << (probe.htp_multi_session_supported ? "true" : "false")
+        << ",\"active_backend\":\"" << json_escape(probe.active_backend)
+        << "\"}";
+    return emit_json(oss.str());
+  }
+
+  if (model.empty() && !dry_run) {
+    std::fprintf(stderr, "--model is required (or pass --dry-run)\n");
+    return 64;
+  }
+
   if (dry_run) {
     std::ostringstream oss;
     oss << "{"
@@ -296,6 +373,10 @@ int main(int argc, char **argv) {
         << ",\"preset\":\"" << json_escape(preset) << "\""
         << ",\"model\":\"" << json_escape(model) << "\""
         << ",\"family\":\"" << json_escape(family) << "\""
+        << ",\"htp_runtime_dir\":\"" << json_escape(htp_runtime_dir) << "\""
+        << ",\"htp_arch_detected\":\"none\""
+        << ",\"htp_safe_mode_tripped\":false"
+        << ",\"htp_sessions_active\":0"
         << ",\"experts_dir\":\"" << json_escape(experts_dir) << "\""
         << ",\"engram_ple\":\"" << json_escape(engram_ple) << "\""
         << ",\"draft\":\"" << json_escape(draft_path) << "\""
@@ -334,6 +415,8 @@ int main(int argc, char **argv) {
   config.flash_moe_ram_budget_mb = ram_budget_mb;
   config.use_mmap = 1;
   config.blacklist_path = blacklist.empty() ? nullptr : blacklist.c_str();
+  config.htp_runtime_dir =
+      htp_runtime_dir.empty() ? nullptr : htp_runtime_dir.c_str();
   if (linger_infer_create(&config, &engine, error, sizeof(error)) != 0) {
     std::fprintf(stderr, "%s\n", error);
     return 2;
@@ -355,6 +438,8 @@ int main(int argc, char **argv) {
   model_params.kv_cache_quant = kv;
   model_params.flash_moe_ram_budget_mb = ram_budget_mb;
   model_params.use_mmap = 1;
+  model_params.htp_runtime_dir =
+      htp_runtime_dir.empty() ? nullptr : htp_runtime_dir.c_str();
   model_params.speculative_mode = speculative;
   model_params.adaptive_io_throttle = 1;
   model_params.enable_les_prefetch = 1;
@@ -422,7 +507,6 @@ int main(int argc, char **argv) {
       return 2;
     }
     lossless_status = (primary_output == baseline_output) ? "pass" : "fail";
-    // Restore original model configuration if a park test follows.
     if (run_park_test) {
       linger_infer_load_model(engine, &model_params, &loaded, error,
                               sizeof(error));
@@ -447,7 +531,7 @@ int main(int argc, char **argv) {
     park_freed_mb = park.freed_mb;
   }
 
-  char buf[2048];
+  char buf[2560];
   std::snprintf(
       buf, sizeof(buf),
       "{\"engine_version\":\"%s\",\"abi_version\":%u,\"preset\":\"%s\","
@@ -457,6 +541,8 @@ int main(int argc, char **argv) {
       "\"resident_experts_mb\":%u,\"spec_accept_rate\":%.4f,"
       "\"park_elapsed_ms\":%llu,\"park_freed_mb\":%u,"
       "\"peak_rss_mb\":%u,\"peak_pss_mb\":%u,\"active_backend\":\"%s\","
+      "\"htp_arch_detected\":\"%s\",\"htp_safe_mode_tripped\":%s,"
+      "\"htp_sessions_active\":%u,"
       "\"thermal_status\":%d,\"ppl_kl_check\":%.3f,\"lossless_check\":\"%s\"}",
       linger_infer_engine_version(), linger_infer_abi_version(),
       json_escape(preset).c_str(),
@@ -470,8 +556,12 @@ int main(int argc, char **argv) {
       finite_or_zero(metrics.spec_accept_rate),
       static_cast<unsigned long long>(park_elapsed_ms), park_freed_mb,
       metrics.peak_rss_mb, metrics.peak_pss_mb,
-      json_escape(metrics.active_backend).c_str(), metrics.thermal_status,
-      finite_or_zero(metrics.ppl_kl_check), lossless_status.c_str());
+      json_escape(metrics.active_backend).c_str(),
+      json_escape(loaded.htp_arch_detected).c_str(),
+      loaded.htp_safe_mode_tripped ? "true" : "false",
+      static_cast<unsigned int>(loaded.htp_sessions_active),
+      metrics.thermal_status, finite_or_zero(metrics.ppl_kl_check),
+      lossless_status.c_str());
 
   const int rc = emit_json(buf);
   linger_infer_destroy(engine);

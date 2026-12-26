@@ -1,12 +1,14 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(linger_infer_android VERSION 0.2.0 LANGUAGES C CXX)
+project(linger_infer_android VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 option(GGML_CPU_KLEIDIAI "Enable Arm KleidiAI dispatch" ON)
 option(GGML_VULKAN "Enable Vulkan compute backend" ON)
 option(LINGER_ENABLE_LLAMA "Build the pinned llama.cpp implementation" OFF)
+option(LINGER_BUILD_HEXAGON_PLUGIN "Build optional Qualcomm Hexagon HTP dynamic plugin (libggml-hexagon.so) and QDSP6 v73-v85 skels" OFF)
 set(LINGER_LLAMA_CPP_COMMIT "0376b39f91ade6d482b3a863771cb18114c6fa9e" CACHE STRING "Pinned MIT llama.cpp commit")
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/CMakeLists.txt")
   message(FATAL_ERROR "Pinned llama.cpp submodule is missing. Clone with --recursive.")
@@ -57,6 +59,9 @@ if(LINGER_ENABLE_LLAMA)
   # Android uses ggml's pthread thread pool. OpenMP would add a dynamic libomp
   # DT_NEEDED dependency and compete with the Prime/Big affinity selector.
   set(GGML_OPENMP OFF CACHE BOOL "Disable OpenMP for Android" FORCE)
+  # Hexagon is built strictly as an optional dynamic plugin so core builds stay
+  # 100% independent of libcdsprpc.so and Hexagon SDK.
+  set(GGML_HEXAGON OFF CACHE BOOL "Hexagon is built via LINGER_BUILD_HEXAGON_PLUGIN" FORCE)
   set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
   set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
   set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -77,11 +82,13 @@ set(LINGER_INFER_SOURCES
   src/flash_moe/flash_moe_runtime.cpp
   src/engram/engram_store.cpp
   src/speculative/speculative_decoder.cpp
+  src/hexagon/htp_runtime.cpp
 )
 
 add_library(linger_infer SHARED ${LINGER_INFER_SOURCES})
 target_include_directories(linger_infer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(linger_infer PRIVATE LINGER_INFER_ENGINE_VERSION=\"${PROJECT_VERSION}\")
+target_link_libraries(linger_infer PRIVATE ${CMAKE_DL_LIBS})
 if(GGML_CPU_KLEIDIAI)
   target_compile_definitions(linger_infer PRIVATE GGML_CPU_KLEIDIAI=1)
 endif()
@@ -94,12 +101,31 @@ if(LINGER_ENABLE_LLAMA)
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/include
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/ggml/include
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/tools/mtmd)
-  target_link_libraries(linger_infer PRIVATE llama mtmd)
+  # Retain all ggml-base C API symbols in liblinger_infer.so so an optional
+  # dynamically loaded libggml-hexagon.so shares the exact single ggml-base
+  # instance (preserving multi-buffer identity and unified logging).
+  if(APPLE)
+    target_link_libraries(linger_infer PRIVATE
+      -Wl,-force_load,$<TARGET_FILE:ggml-base>
+      llama mtmd)
+    add_dependencies(linger_infer ggml-base)
+  else()
+    target_link_libraries(linger_infer PRIVATE
+      -Wl,--whole-archive ggml-base -Wl,--no-whole-archive
+      llama mtmd)
+  endif()
 endif()
 if(ANDROID)
   target_link_options(linger_infer PRIVATE -Wl,-z,max-page-size=16384)
 endif()
-set_target_properties(linger_infer PROPERTIES OUTPUT_NAME linger_infer SOVERSION 0 VERSION 0.2.0 BUILD_RPATH_USE_ORIGIN TRUE)
+set_target_properties(linger_infer PROPERTIES OUTPUT_NAME linger_infer SOVERSION 0 VERSION 0.3.0 BUILD_RPATH_USE_ORIGIN TRUE)
+
+if(LINGER_BUILD_HEXAGON_PLUGIN)
+  if(NOT LINGER_ENABLE_LLAMA)
+    message(FATAL_ERROR "LINGER_BUILD_HEXAGON_PLUGIN requires LINGER_ENABLE_LLAMA=ON")
+  endif()
+  add_subdirectory(cmake/hexagon_plugin ${CMAKE_BINARY_DIR}/hexagon-plugin)
+endif()
 
 if(ANDROID)
   add_library(linger_infer_jni SHARED jni/linger_infer_jni.cpp)
@@ -139,6 +165,8 @@ if(BUILD_TESTING)
   target_include_directories(linger_infer_tests PRIVATE include src)
   if(LINGER_ENABLE_LLAMA)
     target_compile_definitions(linger_infer_tests PRIVATE LINGER_WITH_LLAMA=1)
+    target_include_directories(linger_infer_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/ggml/include)
   endif()
   target_link_libraries(linger_infer_tests PRIVATE linger_infer)
   add_test(NAME linger_infer_tests COMMAND linger_infer_tests)

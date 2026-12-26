@@ -10,9 +10,10 @@ extern "C" {
 
 #define LINGER_INFER_ABI_VERSION_V1 1u
 #define LINGER_INFER_ABI_VERSION_V2 2u
-#define LINGER_INFER_ABI_VERSION LINGER_INFER_ABI_VERSION_V2
+#define LINGER_INFER_ABI_VERSION_V3 3u
+#define LINGER_INFER_ABI_VERSION LINGER_INFER_ABI_VERSION_V3
 #ifndef LINGER_INFER_ENGINE_VERSION
-#define LINGER_INFER_ENGINE_VERSION "0.2.0"
+#define LINGER_INFER_ENGINE_VERSION "0.3.0"
 #endif
 
 typedef struct LingerEngineHandle LingerEngineHandle;
@@ -63,6 +64,15 @@ typedef struct LingerHardwareProbeResult {
   char cpu_isa[128];
   char vulkan_device_name[128];
   char active_backend[32];
+  /* Appended in ABI v3 (0.3.0). Callers using abi_version <= 2 omit these. */
+  uint8_t htp_available;
+  uint8_t htp_safe_mode_tripped;
+  uint8_t htp_dma64_supported;
+  uint8_t htp_multi_session_supported;
+  uint32_t htp_vtcm_mb;
+  uint32_t htp_hvx_count;
+  char htp_arch_detected[16];
+  char htp_soc_name[64];
 } LingerHardwareProbeResult;
 
 typedef struct LingerEngineConfig {
@@ -74,6 +84,8 @@ typedef struct LingerEngineConfig {
   LingerKvCacheQuant kv_cache_quant;
   uint32_t flash_moe_ram_budget_mb;
   uint8_t use_mmap;
+  /* Appended in ABI v3 (0.3.0). Callers using abi_version <= 2 omit these. */
+  const char* htp_runtime_dir;
 } LingerEngineConfig;
 
 typedef struct LingerLoadModelParams {
@@ -103,6 +115,10 @@ typedef struct LingerLoadModelResult {
   uint8_t loaded, vision_loaded;
   uint32_t context_tokens, cpu_threads;
   char backend[32];
+  /* Appended in ABI v3 (0.3.0). Callers using abi_version <= 2 omit these. */
+  uint8_t htp_safe_mode_tripped;
+  uint8_t htp_sessions_active;
+  char htp_arch_detected[16];
 } LingerLoadModelResult;
 
 typedef struct LingerImageAttachment {
@@ -180,51 +196,66 @@ typedef struct LingerGenerateCallbacks {
   void* user_data;
 } LingerGenerateCallbacks;
 
-/* Explicit v1 minimum prefix sizes (byte-for-byte compatible with v0.1.0) and
- * v2 full sizes. Canonical *_MIN_SIZE macros match LINGER_INFER_ABI_VERSION
- * (v2) so callers passing (MIN_SIZE, LINGER_INFER_ABI_VERSION) always succeed;
- * binary v1 callers pass (*_V1_MIN_SIZE, LINGER_INFER_ABI_VERSION_V1). */
-#define LINGER_INFER_HARDWARE_PROBE_RESULT_V1_MIN_SIZE ((uint32_t)sizeof(LingerHardwareProbeResult))
-#define LINGER_INFER_HARDWARE_PROBE_RESULT_V2_MIN_SIZE ((uint32_t)sizeof(LingerHardwareProbeResult))
-#define LINGER_INFER_HARDWARE_PROBE_RESULT_MIN_SIZE LINGER_INFER_HARDWARE_PROBE_RESULT_V2_MIN_SIZE
+/* Explicit v1, v2, and v3 minimum prefix sizes (byte-for-byte compatible with
+ * v0.1.0 and v0.2.0). Canonical *_MIN_SIZE macros match LINGER_INFER_ABI_VERSION
+ * (v3) so callers passing (MIN_SIZE, LINGER_INFER_ABI_VERSION) always succeed;
+ * binary v1/v2 callers pass (*_V1_MIN_SIZE, 1) or (*_V2_MIN_SIZE, 2). */
+#define LINGER_INFER_HARDWARE_PROBE_RESULT_V1_MIN_SIZE \
+  ((uint32_t)(offsetof(LingerHardwareProbeResult, active_backend) + 32u))
+#define LINGER_INFER_HARDWARE_PROBE_RESULT_V2_MIN_SIZE \
+  LINGER_INFER_HARDWARE_PROBE_RESULT_V1_MIN_SIZE
+#define LINGER_INFER_HARDWARE_PROBE_RESULT_V3_MIN_SIZE ((uint32_t)sizeof(LingerHardwareProbeResult))
+#define LINGER_INFER_HARDWARE_PROBE_RESULT_MIN_SIZE LINGER_INFER_HARDWARE_PROBE_RESULT_V3_MIN_SIZE
 
-#define LINGER_INFER_ENGINE_CONFIG_V1_MIN_SIZE ((uint32_t)sizeof(LingerEngineConfig))
-#define LINGER_INFER_ENGINE_CONFIG_V2_MIN_SIZE ((uint32_t)sizeof(LingerEngineConfig))
-#define LINGER_INFER_ENGINE_CONFIG_MIN_SIZE LINGER_INFER_ENGINE_CONFIG_V2_MIN_SIZE
+#define LINGER_INFER_ENGINE_CONFIG_V1_MIN_SIZE \
+  ((uint32_t)(offsetof(LingerEngineConfig, use_mmap) + sizeof(uint8_t)))
+#define LINGER_INFER_ENGINE_CONFIG_V2_MIN_SIZE LINGER_INFER_ENGINE_CONFIG_V1_MIN_SIZE
+#define LINGER_INFER_ENGINE_CONFIG_V3_MIN_SIZE ((uint32_t)sizeof(LingerEngineConfig))
+#define LINGER_INFER_ENGINE_CONFIG_MIN_SIZE LINGER_INFER_ENGINE_CONFIG_V3_MIN_SIZE
 
 #define LINGER_INFER_LOAD_MODEL_PARAMS_V1_MIN_SIZE \
   ((uint32_t)(offsetof(LingerLoadModelParams, vision_resolution) + sizeof(uint32_t)))
 #define LINGER_INFER_LOAD_MODEL_PARAMS_V2_MIN_SIZE ((uint32_t)sizeof(LingerLoadModelParams))
-#define LINGER_INFER_LOAD_MODEL_PARAMS_MIN_SIZE LINGER_INFER_LOAD_MODEL_PARAMS_V2_MIN_SIZE
+#define LINGER_INFER_LOAD_MODEL_PARAMS_V3_MIN_SIZE ((uint32_t)sizeof(LingerLoadModelParams))
+#define LINGER_INFER_LOAD_MODEL_PARAMS_MIN_SIZE LINGER_INFER_LOAD_MODEL_PARAMS_V3_MIN_SIZE
 
-#define LINGER_INFER_LOAD_MODEL_RESULT_V1_MIN_SIZE ((uint32_t)sizeof(LingerLoadModelResult))
-#define LINGER_INFER_LOAD_MODEL_RESULT_V2_MIN_SIZE ((uint32_t)sizeof(LingerLoadModelResult))
-#define LINGER_INFER_LOAD_MODEL_RESULT_MIN_SIZE LINGER_INFER_LOAD_MODEL_RESULT_V2_MIN_SIZE
+#define LINGER_INFER_LOAD_MODEL_RESULT_V1_MIN_SIZE \
+  ((uint32_t)(offsetof(LingerLoadModelResult, backend) + 32u))
+#define LINGER_INFER_LOAD_MODEL_RESULT_V2_MIN_SIZE LINGER_INFER_LOAD_MODEL_RESULT_V1_MIN_SIZE
+#define LINGER_INFER_LOAD_MODEL_RESULT_V3_MIN_SIZE ((uint32_t)sizeof(LingerLoadModelResult))
+#define LINGER_INFER_LOAD_MODEL_RESULT_MIN_SIZE LINGER_INFER_LOAD_MODEL_RESULT_V3_MIN_SIZE
 
 #define LINGER_INFER_GENERATE_REQUEST_V1_MIN_SIZE ((uint32_t)sizeof(LingerGenerateRequest))
 #define LINGER_INFER_GENERATE_REQUEST_V2_MIN_SIZE ((uint32_t)sizeof(LingerGenerateRequest))
-#define LINGER_INFER_GENERATE_REQUEST_MIN_SIZE LINGER_INFER_GENERATE_REQUEST_V2_MIN_SIZE
+#define LINGER_INFER_GENERATE_REQUEST_V3_MIN_SIZE ((uint32_t)sizeof(LingerGenerateRequest))
+#define LINGER_INFER_GENERATE_REQUEST_MIN_SIZE LINGER_INFER_GENERATE_REQUEST_V3_MIN_SIZE
 
 #define LINGER_INFER_HUD_SAMPLE_V1_MIN_SIZE \
   ((uint32_t)(offsetof(LingerHudSample, flash_moe_cache_hit_rate) + sizeof(float)))
 #define LINGER_INFER_HUD_SAMPLE_V2_MIN_SIZE ((uint32_t)sizeof(LingerHudSample))
-#define LINGER_INFER_HUD_SAMPLE_MIN_SIZE LINGER_INFER_HUD_SAMPLE_V2_MIN_SIZE
+#define LINGER_INFER_HUD_SAMPLE_V3_MIN_SIZE ((uint32_t)sizeof(LingerHudSample))
+#define LINGER_INFER_HUD_SAMPLE_MIN_SIZE LINGER_INFER_HUD_SAMPLE_V3_MIN_SIZE
 
 #define LINGER_INFER_METRICS_V1_MIN_SIZE \
   ((uint32_t)(offsetof(LingerInferenceMetrics, ppl_kl_check) + sizeof(float)))
 #define LINGER_INFER_METRICS_V2_MIN_SIZE ((uint32_t)sizeof(LingerInferenceMetrics))
-#define LINGER_INFER_METRICS_MIN_SIZE LINGER_INFER_METRICS_V2_MIN_SIZE
+#define LINGER_INFER_METRICS_V3_MIN_SIZE ((uint32_t)sizeof(LingerInferenceMetrics))
+#define LINGER_INFER_METRICS_MIN_SIZE LINGER_INFER_METRICS_V3_MIN_SIZE
 
 #define LINGER_INFER_CALLBACKS_V1_MIN_SIZE ((uint32_t)sizeof(LingerGenerateCallbacks))
 #define LINGER_INFER_CALLBACKS_V2_MIN_SIZE ((uint32_t)sizeof(LingerGenerateCallbacks))
-#define LINGER_INFER_CALLBACKS_MIN_SIZE LINGER_INFER_CALLBACKS_V2_MIN_SIZE
+#define LINGER_INFER_CALLBACKS_V3_MIN_SIZE ((uint32_t)sizeof(LingerGenerateCallbacks))
+#define LINGER_INFER_CALLBACKS_MIN_SIZE LINGER_INFER_CALLBACKS_V3_MIN_SIZE
 
 #define LINGER_INFER_PARK_MEMORY_RESULT_V2_MIN_SIZE ((uint32_t)sizeof(LingerParkMemoryResult))
-#define LINGER_INFER_PARK_MEMORY_RESULT_MIN_SIZE LINGER_INFER_PARK_MEMORY_RESULT_V2_MIN_SIZE
+#define LINGER_INFER_PARK_MEMORY_RESULT_V3_MIN_SIZE ((uint32_t)sizeof(LingerParkMemoryResult))
+#define LINGER_INFER_PARK_MEMORY_RESULT_MIN_SIZE LINGER_INFER_PARK_MEMORY_RESULT_V3_MIN_SIZE
 
 uint32_t linger_infer_abi_version(void);
 const char* linger_infer_engine_version(void);
 int linger_infer_probe_hardware(const char* blacklist_path, LingerHardwareProbeResult* out);
+int linger_infer_probe_hardware_ex(const char* blacklist_path, const char* htp_runtime_dir, LingerHardwareProbeResult* out);
+int linger_infer_reset_htp_safe_mode(const char* htp_runtime_dir);
 int linger_infer_create(const LingerEngineConfig* cfg, LingerEngineHandle** out, char* err_buf, size_t err_cap);
 int linger_infer_load_model(LingerEngineHandle* handle, const LingerLoadModelParams* params, LingerLoadModelResult* out, char* err_buf, size_t err_cap);
 int linger_infer_generate_turn(LingerEngineHandle* handle, const LingerGenerateRequest* req, LingerGenerateCallbacks cb, LingerInferenceMetrics* out, char* err_buf, size_t err_cap);

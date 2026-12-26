@@ -1,38 +1,60 @@
 # linger-infer-android
 
-Clean-room MIT C++20 on-device Q4 inference engine for LingerX Android (`v0.2.0`).
-Built exclusively on a pinned MIT `ggml-org/llama.cpp` submodule and Khronos
-`Vulkan-Headers`, exposing a backwards-compatible versioned C ABI (`v1` & `v2`)
-and the Android JNI bridge
-`dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative`.
+Clean-room MIT C++20 on-device Q4 inference engine for LingerX Android (`v0.3.0`).
+Built exclusively on a pinned MIT `ggml-org/llama.cpp` submodule, Khronos
+`Vulkan-Headers`, and the public containerized Qualcomm Snapdragon toolchain
+(`ghcr.io/snapdragon-toolchain/arm64-android:v0.8`), exposing a
+backwards-compatible versioned C ABI (`v1`, `v2` & `v3`) and the Android JNI
+bridge `dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative`.
 
-## v0.2.0 Capabilities
+> **Silicon Verification Status**: Completed reproducible container
+> cross-compilation, 16 KiB ELF verification, FastRPC protocol &
+> circuit-breaker unit tests, `IQ4_NL` bit-exact parity tests against
+> `llama.cpp`, and Snapdragon/Dimensity ADB benchmark scripts; physical
+> Snapdragon HTP tok/s sign-off pending on-device run.
 
-- **Flash-Streaming MoE (`LFME` v1)**: 4 KiB / 16 KiB page-aligned contiguous
-  expert shards with `experts_manifest.json` + SHA-256 fail-closed verification,
-  repacker CLI (`linger-infer-pack-experts`), `O_DIRECT` + scatter-gather
-  `preadv` + raw Linux `io_uring` syscall probe (zero `liburing` dependency),
-  and transparent fallback to standard single/multi-file GGUF models.
-- **Strictly Lossless Lookahead Expert Scheduling (LES)**: Cross-layer
-  co-activation + router-hint async prefetch, `S_hit`/`S_miss` compute-I/O
-  overlap with in-flight deduplication, canonical index accumulation order for
-  bit-identical IEEE-754 parity, and exact `io_stall_ms` / `flash_moe_cache_hit_rate`
-  telemetry.
-- **Elastic Slab Expert Cache + Millisecond LMK Parking**: Bounded
-  `flash_moe_ram_budget_mb` LFU+LRU slab cache with RAII refcount pinning
-  (`PinGuard`), immediate `madvise(MADV_DONTNEED)` / `munmap` RSS/PSS reclamation
-  via `linger_infer_park_expert_memory(_ex)` and Android `onTrimMemory`, plus
-  adaptive I/O throttling.
-- **Qwen4 20B Engram (`--ple`) UFS Lazy Offloading**: CPU-only demand lookup
-  with `MADV_RANDOM` + bounded residency watermark (`MADV_DONTNEED` eviction)
-  or bounded `pread` cache.
-- **Speculative Decoding**: Qwen4 native MTP, external draft / `DFlash2 Q4_0`,
-  and zero-weight N-gram prompt lookup (`AUTO` selects `MTP -> Draft/DFlash2 -> N-gram`)
-  with strict lossless greedy and rejection-sampling verification.
-- **Zero Regression to v0.1.0**: `Spark-X2.6-4B Q4`, `MiniCPM-V 4.7 1B Q4`,
-  KleidiAI/SME2 Prime+Big thread topology (`KMP_AFFINITY=disabled`), Vulkan
-  crash blacklist sentinel, Q8_0 KV cache, disk KV prefix snapshots (`<think>`
-  stripping), and lazy `mmproj` vision loading remain intact.
+## v0.3.0 Capabilities
+
+- **Qualcomm Snapdragon Hexagon HTP (`v73–v85`) Pure-MIT Acceleration**:
+  - Dynamically loadable ARM64 `libggml-hexagon.so` plugin built from upstream
+    MIT `ggml-org/llama.cpp` (`ggml-hexagon`), sharing the single `ggml-base`
+    instance inside `liblinger_infer.so`, plus separated QDSP6 DSP skels
+    (`htp/libggml-htp-v73.so`, `v75`, `v79`, `v81`, `v85`) covering Snapdragon
+    8 Gen 3, 8s Gen 3, 8 Elite, 8 Elite Gen 5, and 8 Elite Gen 6.
+  - **Persistent FastRPC Crash-Loop Circuit Breaker**: Atomically writes a
+    durable sentinel (`temp + fsync + rename + dir fsync`) before invoking
+    `dlopen("libcdsprpc.so")` or `libggml-hexagon.so`; an uncleared crash
+    sentinel on broken vendor ROMs trips `htp_safe_mode_tripped = true`, skips
+    FastRPC completely on subsequent startups, and falls back to Adreno Vulkan
+    or KleidiAI CPU with zero crash loops. Clear manually via
+    `linger_infer_reset_htp_safe_mode()` / JNI `resetHtpSafeMode()`.
+  - **Dynamic `ADSP_LIBRARY_PATH` / `htp_runtime_dir` Resolution**: Supports
+    Android Split APK extraction of `assets/htp/` skels into `cacheDir/htp/`.
+  - **Large-Weight & Long-Context HTP Stability**: Multi-HTP session
+    partitioning (`HTP0:0,HTP0:1,...`, up to upstream `GGML_HEXAGON_MAX_SESSIONS=16`)
+    enforcing upstream per-session VMEM ceilings (`3000 MiB` on `v73`,
+    `3200 MiB` `HTP_OP_MAX_VMEM_DEFAULT` on `v75–v85`) inside the 3.5 GiB
+    Hexagon PD virtual address ceiling with safe Vulkan/CPU fallback when
+    oversized models exceed PD limits, `Q4_0`/`IQ4_NL` + `Q8_0` KV tuning,
+    `GGML_HEXAGON_DMA64` on `v81+`, adaptive DSP 10-second watchdog prefill
+    chunking, and clean speculative decoding handoff (MTP / Draft / DFlash2
+    deferred N-gram).
+  - **Strict 16 KiB ELF Alignment & QDSP6 Separation**: Every ARM64 host-side
+    `.so` and binary passes 16 KiB `PT_LOAD` (`p_align >= 0x4000`) and zero
+    absolute `DT_NEEDED` verification; QDSP6 skels live strictly under `htp/`.
+- **Native `ggml_type=20 (IQ4_NL)` Engram UFS Offload**:
+  - Bit-accurate `kvalues_iq4nl` (`QK4_NL = 32`, `18 B/block`) dequantization
+    matching `llama.cpp`'s `dequantize_row_iq4_nl`, supporting Unsloth
+    `Qwen4-35B-A3B` Split-2 (`UD-Q4_K_M` & `UD-Q3_K_XL`)
+    `per_layer_token_embd.weight` tensors, direct GGUF & split-shard discovery,
+    `LENGRAM1` v1 tables, bounded UFS row prefetch (`MADV_WILLNEED` / bounded
+    `pread` cache), and zero-UB bounds-checked byte loads.
+- **Full v0.2.0 & v0.1.0 Continuity**: Flash-Streaming MoE (`LFME` v1),
+  strictly lossless Lookahead Expert Scheduling (LES), Elastic Slab Cache &
+  millisecond LMK parking, Speculative Decoding (MTP / Draft / N-gram),
+  KleidiAI/SME2 Prime+Big thread topology, Adreno/Mali Vulkan + crash sentinel,
+  Q8_0 KV cache, disk KV snapshots, and lazy `mmproj` vision loading remain
+  100% intact.
 
 ## Host Build & Tests
 
@@ -50,29 +72,53 @@ cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON \
   -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
 cmake --build build-asan -j4
 ctest --test-dir build-asan --output-on-failure
+
+# host-llama build + bit-exact IQ4_NL parity against llama.cpp
+cmake -S . -B build-llama -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+  -DLINGER_ENABLE_LLAMA=ON -DGGML_VULKAN=OFF -DGGML_CPU_KLEIDIAI=OFF -DGGML_OPENMP=OFF
+cmake --build build-llama -j4
+ctest --test-dir build-llama --output-on-failure
 ```
 
-## Expert Repacking & 12 GB Dimensity ADB Benchmarking
+## Reproducible Snapdragon Hexagon Container Build
 
 ```sh
-# Pack MoE GGUF experts into 16 KiB page-aligned LFME shards
-./build/linger-infer-pack-experts --input model.gguf --output ./experts_lfme --alignment 16384
-./build/linger-infer-pack-experts --verify ./experts_lfme
-
-# One-click ADB benchmark (dry-run or live device)
-./scripts/adb-bench.sh --preset minicpm5-15b --model MiniCPM5-15B-A2.5B-Q4.gguf \
-  --experts-dir ./experts_lfme --park-test-mb 1536 --json-out report.json
-./scripts/adb-bench.sh --preset qwen4-35b-a3b --model Qwen4-35B-A3B-Q4.gguf \
-  --engram-ple Qwen4-PLE.gguf --draft DFlash2-Q4_0.gguf --json-out qwen4.json
+IMG="$(python3 third_party/llama.cpp/ggml/src/ggml-hexagon/toolchain.py image --target android)"
+docker run --rm --platform linux/amd64 -v "$(pwd):/workspace" -w /workspace "$IMG" bash -lc '
+  cmake -S . -B build-android-hexagon -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+    -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+    -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+    -DVulkan_INCLUDE_DIR=/workspace/third_party/Vulkan-Headers/include \
+    -DVulkan_GLSLC_EXECUTABLE="$ANDROID_NDK_ROOT/shader-tools/linux-x86_64/glslc" \
+    -DVulkan_LIBRARY="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/29/libvulkan.so" \
+    -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+    -DBUILD_TESTING=OFF -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON -DGGML_OPENMP=OFF \
+    -DLINGER_ENABLE_LLAMA=ON -DLINGER_BUILD_HEXAGON_PLUGIN=ON
+  cmake --build build-android-hexagon -j4
+  python3 scripts/verify_elf_16k.py build-android-hexagon \
+    --exclude-dir htp --exclude-dir hexagon-plugin \
+    --verify-qdsp6-dir build-android-hexagon/htp
+'
 ```
 
-## Android Requirements
+## ADB Benchmarking (Snapdragon & Dimensity)
 
-Android builds use NDK 27.2.12479018, CMake 3.22.1, API 29, `arm64-v8a`, C++20,
-KleidiAI CPU dispatch, Vulkan compute, `-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON`,
-`-DGGML_OPENMP=OFF`, and 16 KiB ELF `PT_LOAD` alignment. See
-[ABI and JNI](docs/ABI_AND_JNI.md) for C-ABI v1/v2 and Kotlin JNI details.
+```sh
+# Snapdragon Hexagon HTP vs Vulkan vs CPU + FastRPC safe-mode verification
+./scripts/bench_snapdragon_adb.sh --preset snapdragon-8-elite \
+  --model Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --engram-ple Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf \
+  --compare-backends --test-safe-mode --json-out snapdragon_report.json
 
-The release manifest declares `min_android_api: 29` and `abi_version: 2`. A host
-app whose `minSdk` is 26 must check `Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q`
-before calling `System.loadLibrary("linger_infer_jni")`.
+# Dimensity / general Android arm64-v8a benchmark
+./scripts/bench_dimensity_adb.sh --preset minicpm5-15b \
+  --model MiniCPM5-15B-A2.5B-Q4.gguf --experts-dir ./experts_lfme \
+  --park-test-mb 1536 --json-out dimensity_report.json
+```
+
+See [ABI and JNI](docs/ABI_AND_JNI.md) for C-ABI v1/v2/v3 and Kotlin JNI
+details. Release manifests declare `min_android_api: 29` and `abi_version: 3`.
+A host app whose `minSdk` is 26 must check
+`Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q` before calling
+`System.loadLibrary("linger_infer_jni")`.

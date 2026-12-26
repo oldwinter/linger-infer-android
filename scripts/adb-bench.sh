@@ -23,7 +23,9 @@ Options:
   --ctx N               Context length (default: 4096)
   --max-tokens N        Decode tokens (default: 128)
   --threads N           CPU threads (0 = auto Prime+Big)
-  --backend MODE        auto | cpu | vulkan
+  --backend MODE        auto | cpu | vulkan | htp
+  --htp-runtime-dir DIR Optional local HTP QDSP6 skel dir to push
+  --hexagon-lib PATH    Optional ARM64 libggml-hexagon.so path (default: <build-dir>/libggml-hexagon.so)
   --kv-quant TYPE       f16 | q8_0 | q4_0
   --serial ID           ADB device serial
   --build-dir DIR       Android build dir (default: build-android)
@@ -48,6 +50,8 @@ CTX=""
 MAX_TOKENS=""
 THREADS=""
 BACKEND=""
+HTP_RUNTIME_DIR=""
+HEXAGON_LIB=""
 KV_QUANT=""
 SERIAL=""
 JSON_OUT=""
@@ -91,6 +95,8 @@ else
       --max-tokens) MAX_TOKENS="${2:?--max-tokens requires a value}"; shift 2 ;;
       --threads) THREADS="${2:?--threads requires a value}"; shift 2 ;;
       --backend) BACKEND="${2:?--backend requires a value}"; shift 2 ;;
+      --htp-runtime-dir) HTP_RUNTIME_DIR="${2:?--htp-runtime-dir requires a value}"; shift 2 ;;
+      --hexagon-lib) HEXAGON_LIB="${2:?--hexagon-lib requires a value}"; shift 2 ;;
       --kv-quant) KV_QUANT="${2:?--kv-quant requires a value}"; shift 2 ;;
       --serial) SERIAL="${2:?--serial requires a value}"; shift 2 ;;
       --build-dir) BUILD_DIR="${2:?--build-dir requires a value}"; shift 2 ;;
@@ -156,6 +162,7 @@ BENCH_FLAGS=(--model "$REMOTE_DIR/model.gguf")
 [[ -n "$MAX_TOKENS" ]] && BENCH_FLAGS+=(--max-tokens "$MAX_TOKENS")
 [[ -n "$THREADS" ]] && BENCH_FLAGS+=(--threads "$THREADS")
 [[ -n "$BACKEND" ]] && BENCH_FLAGS+=(--backend "$BACKEND")
+[[ -n "$HTP_RUNTIME_DIR" ]] && BENCH_FLAGS+=(--htp-runtime-dir "$REMOTE_DIR/htp")
 [[ -n "$KV_QUANT" ]] && BENCH_FLAGS+=(--kv-quant "$KV_QUANT")
 [[ -n "$JSON_OUT" ]] && BENCH_FLAGS+=(--json-out "$REMOTE_JSON")
 if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
@@ -192,8 +199,34 @@ fi
 if [[ -n "$MMPROJ_PATH" ]]; then
   run_or_print "${ADB[@]}" push "$MMPROJ_PATH" "$REMOTE_DIR/mmproj.gguf"
 fi
+if [[ "$BACKEND" == "htp" || -n "$HTP_RUNTIME_DIR" ]]; then
+  if [[ -z "$HEXAGON_LIB" ]]; then
+    if [[ -f "$BUILD_DIR/libggml-hexagon.so" ]]; then
+      HEXAGON_LIB="$BUILD_DIR/libggml-hexagon.so"
+    elif [[ -f "$BUILD_DIR/hexagon-plugin/libggml-hexagon.so" ]]; then
+      HEXAGON_LIB="$BUILD_DIR/hexagon-plugin/libggml-hexagon.so"
+    else
+      HEXAGON_LIB="$BUILD_DIR/libggml-hexagon.so"
+    fi
+  fi
+  run_or_print "${ADB[@]}" push "$HEXAGON_LIB" "$REMOTE_DIR/libggml-hexagon.so"
+fi
+if [[ -n "$HTP_RUNTIME_DIR" ]]; then
+  run_or_print "${ADB[@]}" shell mkdir -p "$REMOTE_DIR/htp"
+  run_or_print "${ADB[@]}" push "$HTP_RUNTIME_DIR/." "$REMOTE_DIR/htp/"
+fi
 
-REMOTE_CMD="$(join_command env "LD_LIBRARY_PATH=$REMOTE_DIR" KMP_AFFINITY=disabled \
+REMOTE_ENV=(env "LD_LIBRARY_PATH=$REMOTE_DIR" KMP_AFFINITY=disabled)
+if [[ -n "$HTP_RUNTIME_DIR" ]]; then
+  ADSP_SEARCH="$REMOTE_DIR/htp;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/dsp"
+  REMOTE_ENV+=(
+    "GGML_HEXAGON_LIBHTP_DIR=$REMOTE_DIR/htp"
+    "ADSP_LIBRARY_PATH=$ADSP_SEARCH"
+    "CDSP_LIBRARY_PATH=$ADSP_SEARCH"
+    "CDSP1_LIBRARY_PATH=$ADSP_SEARCH"
+  )
+fi
+REMOTE_CMD="$(join_command "${REMOTE_ENV[@]}" \
   "$REMOTE_DIR/linger-infer-bench" "${BENCH_FLAGS[@]}")"
 run_or_print "${ADB[@]}" shell "$REMOTE_CMD"
 
