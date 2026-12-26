@@ -46,7 +46,7 @@ std::u16string utf8_to_utf16(std::string_view input) {
       codepoint = (codepoint << 6) | (byte & 0x3F);
     }
     if ((width == 3 &&
-         (codepoint < 0x800 || codepoint > 0xD7FF && codepoint < 0xE000)) ||
+         (codepoint < 0x800 || (codepoint > 0xD7FF && codepoint < 0xE000))) ||
         (width == 4 && (codepoint < 0x10000 || codepoint > 0x10FFFF)))
       valid = false;
     if (!valid) {
@@ -245,6 +245,13 @@ void on_hud(const LingerHudSample *sample, void *user) {
 
   std::string json = "{}";
   if (sample != nullptr) {
+    const bool has_v2 =
+        sample->struct_size >= LINGER_INFER_HUD_SAMPLE_V2_MIN_SIZE;
+    const float io_stall_ms = has_v2 ? sample->io_stall_ms : 0.0f;
+    const uint32_t resident_experts_mb =
+        has_v2 ? sample->resident_experts_mb : 0u;
+    const float spec_accept_rate = has_v2 ? sample->spec_accept_rate : 0.0f;
+
     json =
         "{\"phase\":" + std::to_string(sample->phase) +
         ",\"ttft_ms\":" + std::to_string(sample->ttft_ms) +
@@ -260,7 +267,10 @@ void on_hud(const LingerHudSample *sample, void *user) {
         ",\"active_backend_detail\":\"" +
         json_escape(sample->active_backend_detail) +
         "\",\"flash_moe_cache_hit_rate\":" +
-        finite_number(sample->flash_moe_cache_hit_rate) + "}";
+        finite_number(sample->flash_moe_cache_hit_rate) +
+        ",\"io_stall_ms\":" + finite_number(io_stall_ms) +
+        ",\"resident_experts_mb\":" + std::to_string(resident_experts_mb) +
+        ",\"spec_accept_rate\":" + finite_number(spec_accept_rate) + "}";
   }
 
   jstring value = new_java_string(env, json);
@@ -386,6 +396,10 @@ Java_dev_oldwinter_lingerx_ondevice_nativebridge_LingerInferNative_loadModel(
   params.kv_cache_quant = static_cast<LingerKvCacheQuant>(kv_quant);
   params.use_mmap = 1;
   params.vision_resolution = static_cast<uint32_t>(vision_resolution);
+  params.speculative_mode = LINGER_SPECULATIVE_NONE;
+  params.adaptive_io_throttle = 1;
+  params.enable_les_prefetch = 1;
+  params.enable_io_uring_probe = 1;
 
   LingerLoadModelResult loaded{};
   loaded.struct_size = sizeof(loaded);
@@ -395,6 +409,101 @@ Java_dev_oldwinter_lingerx_ondevice_nativebridge_LingerInferNative_loadModel(
       reinterpret_cast<LingerEngineHandle *>(native_handle), &params, &loaded,
       error, sizeof(error));
   return error_result(env, result, error);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_oldwinter_lingerx_ondevice_nativebridge_LingerInferNative_loadModelV2(
+    JNIEnv *env, jclass, jlong native_handle, jstring model, jstring mmproj,
+    jstring engram_ple, jstring draft_model, jstring experts_dir, jint context,
+    jint threads, jint accelerator, jint kv_quant,
+    jint flash_moe_ram_budget_mb, jboolean use_mmap, jint speculative_mode,
+    jstring htp_runtime_dir, jint vision_resolution) {
+  std::string model_path;
+  std::string mmproj_path;
+  std::string engram_ple_path;
+  std::string draft_model_path;
+  std::string experts_dir_path;
+  std::string htp_dir_path;
+  if (!get_string(env, model, model_path) ||
+      !get_string(env, mmproj, mmproj_path) ||
+      !get_string(env, engram_ple, engram_ple_path) ||
+      !get_string(env, draft_model, draft_model_path) ||
+      !get_string(env, experts_dir, experts_dir_path) ||
+      !get_string(env, htp_runtime_dir, htp_dir_path)) {
+    return -1;
+  }
+  if (context < 0 || threads < 0 || accelerator < 0 || kv_quant < 0 ||
+      flash_moe_ram_budget_mb < 0 || speculative_mode < 0 ||
+      vision_resolution < 0) {
+    throw_error(env, "loadModelV2 arguments must be non-negative");
+    return -1;
+  }
+
+  LingerLoadModelParams params{};
+  params.struct_size = sizeof(params);
+  params.abi_version = LINGER_INFER_ABI_VERSION;
+  params.primary_path = model_path.c_str();
+  params.mmproj_path = mmproj_path.empty() ? nullptr : mmproj_path.c_str();
+  params.engram_ple_path =
+      engram_ple_path.empty() ? nullptr : engram_ple_path.c_str();
+  params.draft_path =
+      draft_model_path.empty() ? nullptr : draft_model_path.c_str();
+  params.experts_dir =
+      experts_dir_path.empty() ? nullptr : experts_dir_path.c_str();
+  params.accelerator = static_cast<LingerAccelerator>(accelerator);
+  params.max_context_tokens = static_cast<uint32_t>(context);
+  params.cpu_threads = static_cast<uint32_t>(threads);
+  params.kv_cache_quant = static_cast<LingerKvCacheQuant>(kv_quant);
+  params.flash_moe_ram_budget_mb =
+      static_cast<uint32_t>(flash_moe_ram_budget_mb);
+  params.use_mmap = use_mmap == JNI_TRUE ? 1 : 0;
+  params.htp_runtime_dir =
+      htp_dir_path.empty() ? nullptr : htp_dir_path.c_str();
+  params.vision_resolution = static_cast<uint32_t>(vision_resolution);
+  params.speculative_mode =
+      static_cast<LingerSpeculativeMode>(speculative_mode);
+  params.adaptive_io_throttle = 1;
+  params.enable_les_prefetch = 1;
+  params.enable_io_uring_probe = 1;
+
+  LingerLoadModelResult loaded{};
+  loaded.struct_size = sizeof(loaded);
+  loaded.abi_version = LINGER_INFER_ABI_VERSION;
+  char error[512]{};
+  const int result = linger_infer_load_model(
+      reinterpret_cast<LingerEngineHandle *>(native_handle), &params, &loaded,
+      error, sizeof(error));
+  return error_result(env, result, error);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_oldwinter_lingerx_ondevice_nativebridge_LingerInferNative_parkExpertMemory(
+    JNIEnv *env, jclass, jlong native_handle, jint target_free_mb) {
+  if (target_free_mb < 0) {
+    throw_error(env, "targetFreeMb must be non-negative");
+    return nullptr;
+  }
+  LingerParkMemoryResult park{};
+  park.struct_size = sizeof(park);
+  park.abi_version = LINGER_INFER_ABI_VERSION;
+  char error[512]{};
+  const int rc = linger_infer_park_expert_memory_ex(
+      reinterpret_cast<LingerEngineHandle *>(native_handle),
+      static_cast<uint32_t>(target_free_mb), &park, error, sizeof(error));
+  if (rc != 0) {
+    const std::string fail_json =
+        "{\"ok\":false,\"error\":\"" + json_escape(error) + "\"}";
+    return new_java_string(env, fail_json);
+  }
+  const std::string json =
+      "{\"ok\":true,\"freed_mb\":" + std::to_string(park.freed_mb) +
+      ",\"remaining_resident_mb\":" +
+      std::to_string(park.remaining_resident_mb) +
+      ",\"elapsed_ms\":" + std::to_string(park.elapsed_ms) +
+      ",\"evicted_slabs\":" + std::to_string(park.evicted_slabs) +
+      ",\"deferred_pinned_slabs\":" +
+      std::to_string(park.deferred_pinned_slabs) + "}";
+  return new_java_string(env, json);
 }
 
 extern "C" JNIEXPORT jint JNICALL

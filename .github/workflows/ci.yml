@@ -12,16 +12,51 @@ jobs:
         with: {submodules: recursive}
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
-      - name: Configure and test host
-        run: cmake -S . -B build -DBUILD_TESTING=ON -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON
-      - name: Build and run ctest
+      - name: Configure and test Debug host
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON
+      - name: Build and run Debug ctest
         run: cmake --build build --parallel 2 && ctest --test-dir build --output-on-failure
-      - name: Configure Release host
+      - name: Configure and test Release host
         run: cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON
       - name: Build and run Release ctest
         run: cmake --build build-release --parallel 2 && ctest --test-dir build-release --output-on-failure
+      - name: Configure and test ASAN+UBSAN host
+        run: >-
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
+          -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Build and run ASAN+UBSAN ctest
+        run: cmake --build build-asan --parallel 2 && ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ctest --test-dir build-asan --output-on-failure
       - name: Script checks
-        run: python3 scripts/check_llama_commit.py && python3 scripts/check_vulkan_headers.py && python3 -m py_compile scripts/verify_elf_16k.py && bash -n scripts/bench_dimensity_adb.sh
+        run: >-
+          python3 scripts/check_llama_commit.py &&
+          python3 scripts/check_vulkan_headers.py &&
+          python3 -m py_compile scripts/verify_elf_16k.py tests/test_verify_elf.py tests/test_cli_and_scripts.py &&
+          bash -n scripts/adb-bench.sh scripts/bench_dimensity_adb.sh
+  host-llama:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: {submodules: recursive}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: linger-infer-host-llama-ccache-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', '.gitmodules') }}
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build ccache
+      - name: Configure host with LINGER_ENABLE_LLAMA=ON
+        run: >-
+          cmake -S . -B build-llama -G Ninja
+          -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DLINGER_ENABLE_LLAMA=ON -DGGML_VULKAN=OFF -DGGML_CPU_KLEIDIAI=OFF -DGGML_OPENMP=OFF
+      - name: Build and run host-llama ctest
+        run: cmake --build build-llama --parallel 2 && ctest --test-dir build-llama --output-on-failure
   android:
     runs-on: ubuntu-24.04
     steps:
@@ -82,6 +117,7 @@ jobs:
           -DVulkan_LIBRARY="$VULKAN_LIBRARY"
           -DCMAKE_MAKE_PROGRAM="$ANDROID_SDK_ROOT/cmake/3.22.1/bin/ninja"
           -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DBUILD_TESTING=OFF
           -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON -DGGML_OPENMP=OFF -DLINGER_ENABLE_LLAMA=ON
       - name: Build arm64-v8a
         run: cmake --build build-android --parallel 2
@@ -92,8 +128,9 @@ jobs:
           test -x "$llvm_readelf"
           mapfile -t libraries < <(find build-android -type f -name '*.so' -print | sort)
           test "${#libraries[@]}" -gt 0
-          artifacts=("${libraries[@]}")
-          test -f build-android/linger-infer-bench && artifacts+=(build-android/linger-infer-bench)
+          test -f build-android/linger-infer-bench
+          test -f build-android/linger-infer-pack-experts
+          artifacts=("${libraries[@]}" build-android/linger-infer-bench build-android/linger-infer-pack-experts)
           for so in "${artifacts[@]}"; do
             echo "===== $so program headers ====="
             "$llvm_readelf" -lW "$so" | awk '/LOAD/{print}'

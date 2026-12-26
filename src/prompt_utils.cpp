@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -200,6 +201,45 @@ std::string strip_closed_thinking_blocks(const std::string &text) {
     cursor = close + kClose.size();
   }
   return output;
+}
+
+bool is_qwen4_family(std::string_view family_hint) {
+  return family_hint.find("Qwen4") != std::string_view::npos ||
+         family_hint.find("qwen4") != std::string_view::npos;
+}
+
+bool is_spark25_family(std::string_view family_hint) {
+  return family_hint.find("spark2_5") != std::string_view::npos ||
+         family_hint.find("Spark-X2.6") != std::string_view::npos ||
+         family_hint.find("spark-x2.6") != std::string_view::npos;
+}
+
+float resolve_effective_temperature(std::string_view family_hint,
+                                    LingerThinkingEffort thinking_effort,
+                                    float requested_temperature) {
+  const float safe_temp =
+      (std::isfinite(requested_temperature) && requested_temperature >= 0.0f)
+          ? requested_temperature
+          : 0.0f;
+  // Qwen4 anti-collapse guard applies strictly to Qwen4 families; other model
+  // families (MiniCPM5, Spark-X2.6, generic) keep 0.0f for greedy decoding.
+  if (is_qwen4_family(family_hint) && safe_temp <= 0.0f) {
+    return thinking_effort == LINGER_THINKING_LOW ? 0.4f : 0.6f;
+  }
+  return safe_temp;
+}
+
+std::string apply_model_prompt_guards(std::string_view family_hint,
+                                      LingerThinkingEffort thinking_effort,
+                                      std::string_view prompt) {
+  std::string out(prompt);
+  if (is_spark25_family(family_hint) &&
+      thinking_effort == LINGER_THINKING_NONE) {
+    if (out.rfind("<|enable_thinking|>false\n", 0) != 0) {
+      out = "<|enable_thinking|>false\n" + out;
+    }
+  }
+  return out;
 }
 
 bool write_kv_snapshot(const fs::path &root, const fs::path &relative_path,

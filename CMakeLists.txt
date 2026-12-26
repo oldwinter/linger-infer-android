@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(linger_infer_android VERSION 0.1.0 LANGUAGES C CXX)
+project(linger_infer_android VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -48,10 +48,11 @@ endif()
 if(NOT Vulkan_GLSLC_EXECUTABLE)
   find_program(Vulkan_GLSLC_EXECUTABLE NAMES glslc)
 endif()
-if(LINGER_ENABLE_LLAMA AND NOT Vulkan_GLSLC_EXECUTABLE)
+if(LINGER_ENABLE_LLAMA AND GGML_VULKAN AND NOT Vulkan_GLSLC_EXECUTABLE)
   message(FATAL_ERROR "Vulkan_GLSLC_EXECUTABLE must point to a host glslc binary for Android cross-compilation")
 endif()
 if(LINGER_ENABLE_LLAMA)
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
   set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
   # Android uses ggml's pthread thread pool. OpenMP would add a dynamic libomp
   # DT_NEEDED dependency and compete with the Prime/Big affinity selector.
@@ -64,7 +65,21 @@ if(LINGER_ENABLE_LLAMA)
   add_subdirectory(third_party/llama.cpp ${CMAKE_BINARY_DIR}/llama.cpp EXCLUDE_FROM_ALL)
 endif()
 
-add_library(linger_infer SHARED src/engine.cpp src/prompt_utils.cpp)
+set(LINGER_INFER_SOURCES
+  src/engine.cpp
+  src/prompt_utils.cpp
+  src/flash_moe/sha256.cpp
+  src/flash_moe/gguf_reader.cpp
+  src/flash_moe/expert_pack.cpp
+  src/flash_moe/block_io.cpp
+  src/flash_moe/elastic_cache.cpp
+  src/flash_moe/les_scheduler.cpp
+  src/flash_moe/flash_moe_runtime.cpp
+  src/engram/engram_store.cpp
+  src/speculative/speculative_decoder.cpp
+)
+
+add_library(linger_infer SHARED ${LINGER_INFER_SOURCES})
 target_include_directories(linger_infer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(linger_infer PRIVATE LINGER_INFER_ENGINE_VERSION=\"${PROJECT_VERSION}\")
 if(GGML_CPU_KLEIDIAI)
@@ -84,7 +99,7 @@ endif()
 if(ANDROID)
   target_link_options(linger_infer PRIVATE -Wl,-z,max-page-size=16384)
 endif()
-set_target_properties(linger_infer PROPERTIES OUTPUT_NAME linger_infer SOVERSION 0 VERSION 0.1.0 BUILD_RPATH_USE_ORIGIN TRUE)
+set_target_properties(linger_infer PROPERTIES OUTPUT_NAME linger_infer SOVERSION 0 VERSION 0.2.0 BUILD_RPATH_USE_ORIGIN TRUE)
 
 if(ANDROID)
   add_library(linger_infer_jni SHARED jni/linger_infer_jni.cpp)
@@ -103,15 +118,33 @@ if(ANDROID)
   target_link_options(linger-infer-bench PRIVATE -Wl,-z,max-page-size=16384)
 endif()
 
+add_executable(linger-infer-pack-experts
+  tools/linger-infer-pack-experts.cpp
+  src/flash_moe/sha256.cpp
+  src/flash_moe/gguf_reader.cpp
+  src/flash_moe/expert_pack.cpp
+)
+target_include_directories(linger-infer-pack-experts PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(ANDROID OR UNIX)
+  set_target_properties(linger-infer-pack-experts PROPERTIES BUILD_RPATH "$ORIGIN:$ORIGIN/lib" INSTALL_RPATH "$ORIGIN:$ORIGIN/lib")
+endif()
+if(ANDROID)
+  target_link_options(linger-infer-pack-experts PRIVATE -Wl,-z,max-page-size=16384)
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_executable(linger_infer_tests tests/test_engine.cpp)
   target_include_directories(linger_infer_tests PRIVATE include src)
+  if(LINGER_ENABLE_LLAMA)
+    target_compile_definitions(linger_infer_tests PRIVATE LINGER_WITH_LLAMA=1)
+  endif()
   target_link_libraries(linger_infer_tests PRIVATE linger_infer)
   add_test(NAME linger_infer_tests COMMAND linger_infer_tests)
   add_test(NAME verify_elf_16k_tests COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_verify_elf.py)
+  add_test(NAME bench_and_packer_cli_tests COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli_and_scripts.py ${CMAKE_BINARY_DIR} ${LINGER_ENABLE_LLAMA})
 endif()
 
-install(TARGETS linger_infer linger-infer-bench RUNTIME DESTINATION bin LIBRARY DESTINATION lib ARCHIVE DESTINATION lib)
+install(TARGETS linger_infer linger-infer-bench linger-infer-pack-experts RUNTIME DESTINATION bin LIBRARY DESTINATION lib ARCHIVE DESTINATION lib)
 install(DIRECTORY include/ DESTINATION include)

@@ -39,6 +39,14 @@ def main() -> int:
         valid = root / "libvalid.so"; valid.write_bytes(make_elf())
         result = run(valid); assert result.returncode == 0, result.stderr + result.stdout; assert "PT_LOAD aligns=[16384, 16384]" in result.stdout and "libc.so" in result.stdout
         executable = root / "linger-infer-bench"; executable.write_bytes(make_elf(executable=True)); assert run(executable).returncode == 0
+        packer_dir = root / "scan_dir"; packer_dir.mkdir()
+        (packer_dir / "liblinger_infer.so").write_bytes(make_elf())
+        (packer_dir / "linger-infer-bench").write_bytes(make_elf(executable=True))
+        (packer_dir / "linger-infer-pack-experts").write_bytes(make_elf(executable=True))
+        dir_res = run(packer_dir)
+        assert dir_res.returncode == 0 and "linger-infer-pack-experts" in dir_res.stdout, dir_res.stderr + dir_res.stdout
+        (packer_dir / "linger-infer-pack-experts").write_bytes(make_elf(executable=True, bad_align=True))
+        assert_failure(packer_dir, "p_align=1")
         bad = root / "libabsolute.so"; bad.write_bytes(make_elf(needed="/tmp/libbad.so")); assert_failure(bad, "path DT_NEEDED")
         bad = root / "libomp.so"; bad.write_bytes(make_elf(needed="libomp.so")); assert_failure(bad, "OpenMP DT_NEEDED")
         bad = root / "libunaligned.so"; bad.write_bytes(make_elf(bad_align=True)); assert_failure(bad, "p_align=1")
