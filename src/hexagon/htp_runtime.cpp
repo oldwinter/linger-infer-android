@@ -3,15 +3,19 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace fs = std::filesystem;
 
@@ -19,21 +23,91 @@ namespace linger::hexagon {
 namespace {
 
 constexpr const char *kSentinelFilename = ".linger_htp_probe.sentinel";
+constexpr const char *kBlacklistSentinelSuffix = ".htp.sentinel";
 
 std::mutex &safe_mode_mu() {
   static std::mutex mu;
   return mu;
 }
 
-// Tracks paths known to be tripped within this process even if the caller later
-// omits explicit paths; cleared by reset_htp_safe_mode().
+std::mutex &htp_env_mu() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::atomic<std::uint64_t> &probe_counter() {
+  static std::atomic<std::uint64_t> counter{0};
+  return counter;
+}
+
+// Tracks active guarded sections per canonical sentinel path under
+// safe_mode_mu() so concurrent probes/bring-ups never disarm each other's
+// sentinel and reset_htp_safe_mode() cannot delete a live probe sentinel.
+std::unordered_map<std::string, std::size_t> &active_sentinel_refs() {
+  static std::unordered_map<std::string, std::size_t> refs;
+  return refs;
+}
+
+std::unordered_set<std::string> &tripped_active_keys() {
+  static std::unordered_set<std::string> tripped;
+  return tripped;
+}
+
+// Tracks whether safe mode was tripped within this process even if a caller
+// later omits explicit paths; cleared by reset_htp_safe_mode().
 bool &process_safe_mode_latched() {
   static bool latched = false;
   return latched;
 }
 
-bool atomic_write_file(const fs::path &path, const std::string &content) {
+bool contains_control_chars(const std::string &s) noexcept {
+  for (unsigned char ch : s) {
+    if (ch < 0x20u || ch == 0x7fu)
+      return true;
+  }
+  return false;
+}
+
+bool has_path_traversal(const fs::path &path) {
+  const std::string raw = path.string();
+  if (raw.empty() || contains_control_chars(raw))
+    return true;
+  for (const auto &part : path) {
+    if (part == "..")
+      return true;
+  }
+  return false;
+}
+
+bool is_allowed_sentinel_path(const fs::path &path) {
+  if (path.empty() || has_path_traversal(path))
+    return false;
+  const std::string name = path.filename().string();
+  if (name == kSentinelFilename)
+    return true;
+  const std::string suffix(kBlacklistSentinelSuffix);
+  return name.size() > suffix.size() &&
+         name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+std::string normalize_sentinel_key(const fs::path &path) {
   if (path.empty())
+    return {};
+  std::error_code ec;
+  fs::path parent = path.parent_path();
+  if (parent.empty())
+    parent = ".";
+  fs::path canon_parent = fs::weakly_canonical(parent, ec);
+  if (ec) {
+    canon_parent = fs::absolute(parent, ec);
+    if (ec)
+      canon_parent = parent;
+  }
+  return (canon_parent / path.filename()).lexically_normal().string();
+}
+
+bool atomic_write_file(const fs::path &path, const std::string &content) {
+  if (path.empty() || has_path_traversal(path))
     return false;
   fs::path parent = path.parent_path();
   if (parent.empty())
@@ -43,27 +117,47 @@ bool atomic_write_file(const fs::path &path, const std::string &content) {
   if (ec)
     return false;
 
-  const std::string tmp = path.string() + ".tmp." +
-                          std::to_string(static_cast<long long>(::getpid()));
-  {
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    if (!out)
-      return false;
-    out.write(content.data(), static_cast<std::streamsize>(content.size()));
-    out.flush();
-    if (!out) {
+  // Never follow a symlink or overwrite a directory when writing a sentinel.
+  const fs::file_status dst_st = fs::symlink_status(path, ec);
+  if (!ec && (dst_st.type() == fs::file_type::directory ||
+              dst_st.type() == fs::file_type::symlink)) {
+    return false;
+  }
+
+  static std::atomic<std::uint64_t> tmp_seq{0};
+  const std::uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
+  const std::string tmp =
+      path.string() + ".tmp." +
+      std::to_string(static_cast<long long>(::getpid())) + "." +
+      std::to_string(seq);
+
+  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (fd < 0)
+    return false;
+
+  const char *ptr = content.data();
+  std::size_t rem = content.size();
+  while (rem > 0) {
+    const ssize_t n = ::write(fd, ptr, rem);
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      ::close(fd);
       ::unlink(tmp.c_str());
       return false;
     }
+    ptr += n;
+    rem -= static_cast<std::size_t>(n);
   }
-  int fd = ::open(tmp.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0 || ::fsync(fd) != 0) {
-    if (fd >= 0)
-      ::close(fd);
+  if (::fsync(fd) != 0) {
+    ::close(fd);
     ::unlink(tmp.c_str());
     return false;
   }
-  ::close(fd);
+  if (::close(fd) != 0) {
+    ::unlink(tmp.c_str());
+    return false;
+  }
 
   if (::rename(tmp.c_str(), path.c_str()) != 0) {
     ::unlink(tmp.c_str());
@@ -80,10 +174,22 @@ bool atomic_write_file(const fs::path &path, const std::string &content) {
 bool atomic_unlink_file(const fs::path &path) {
   if (path.empty())
     return true;
+  if (has_path_traversal(path))
+    return false;
   std::error_code ec;
-  if (!fs::exists(path, ec))
+  const fs::file_status st = fs::symlink_status(path, ec);
+  if (ec == std::errc::no_such_file_or_directory ||
+      ec == std::errc::not_a_directory ||
+      st.type() == fs::file_type::not_found) {
     return true;
-  if (::unlink(path.c_str()) != 0 && errno != ENOENT)
+  }
+  if (ec)
+    return false;
+  // Never remove directories; unlink removes both regular files and
+  // live/dangling symlinks without following symlink targets.
+  if (st.type() == fs::file_type::directory)
+    return false;
+  if (::unlink(path.c_str()) != 0 && errno != ENOENT && errno != ENOTDIR)
     return false;
   fs::path parent = path.parent_path();
   if (parent.empty())
@@ -108,6 +214,55 @@ std::string read_trimmed_file(const fs::path &path) {
     text.pop_back();
   }
   return text;
+}
+
+bool is_htp_sentinel_tripped_locked(const fs::path &sentinel_path,
+                                    std::string *reason_out,
+                                    bool *is_symlink_out = nullptr) {
+  if (is_symlink_out)
+    *is_symlink_out = false;
+  if (sentinel_path.empty())
+    return false;
+  std::error_code ec;
+  const fs::file_status st = fs::symlink_status(sentinel_path, ec);
+  if (ec == std::errc::no_such_file_or_directory ||
+      ec == std::errc::not_a_directory ||
+      st.type() == fs::file_type::not_found) {
+    return false;
+  }
+  if (ec) {
+    if (reason_out)
+      *reason_out = "sentinel_stat_error";
+    return true;
+  }
+  if (st.type() == fs::file_type::symlink) {
+    if (is_symlink_out)
+      *is_symlink_out = true;
+    if (reason_out)
+      *reason_out = "symlink_sentinel";
+    return true;
+  }
+  if (st.type() != fs::file_type::regular) {
+    if (reason_out)
+      *reason_out = "non_regular_sentinel";
+    return true;
+  }
+  const std::string state = read_trimmed_file(sentinel_path);
+  if (state.rfind("CLEAN:", 0) == 0)
+    return false;
+  if (reason_out) {
+    *reason_out = state.empty() ? "corrupt_or_empty_sentinel" : state;
+  }
+  return true;
+}
+
+void set_env_if_unset_locked(const char *name, const char *value) {
+  if (!name || !*name || !value || !*value)
+    return;
+  const char *existing = std::getenv(name);
+  if (!existing || !*existing) {
+    ::setenv(name, value, 1);
+  }
 }
 
 bool dir_contains_htp_skel(const fs::path &dir) {
@@ -293,41 +448,75 @@ FastRpcProbeTransport make_system_fastrpc_transport() {
 fs::path resolve_htp_sentinel_path(const char *htp_runtime_dir,
                                    const char *blacklist_path) {
   if (htp_runtime_dir && *htp_runtime_dir) {
-    return fs::path(htp_runtime_dir) / kSentinelFilename;
+    const fs::path base(htp_runtime_dir);
+    if (has_path_traversal(base))
+      return {};
+    return base / kSentinelFilename;
   }
   if (blacklist_path && *blacklist_path) {
-    return fs::path(std::string(blacklist_path) + ".htp.sentinel");
+    const fs::path p(std::string(blacklist_path) + kBlacklistSentinelSuffix);
+    if (has_path_traversal(p))
+      return {};
+    return p;
   }
+  std::lock_guard env_lock(htp_env_mu());
   const char *env_dir = std::getenv("LINGER_HTP_STATE_DIR");
   if (env_dir && *env_dir) {
-    return fs::path(env_dir) / kSentinelFilename;
+    const fs::path base(env_dir);
+    if (has_path_traversal(base))
+      return {};
+    return base / kSentinelFilename;
   }
   return {};
+}
+
+bool is_valid_htp_search_dir(const fs::path &dir) noexcept {
+  const std::string s = dir.string();
+  if (s.empty())
+    return false;
+  for (unsigned char ch : s) {
+    if (ch == ';' || ch < 0x20u || ch == 0x7fu)
+      return false;
+  }
+  return true;
 }
 
 fs::path resolve_htp_skel_dir(const char *htp_runtime_dir) {
   std::vector<fs::path> candidates;
   if (htp_runtime_dir && *htp_runtime_dir) {
-    candidates.emplace_back(htp_runtime_dir);
-    candidates.emplace_back(fs::path(htp_runtime_dir) / "htp");
+    const fs::path base(htp_runtime_dir);
+    if (is_valid_htp_search_dir(base)) {
+      candidates.emplace_back(base);
+      candidates.emplace_back(base / "htp");
+    }
   }
-  const char *env_dir = std::getenv("GGML_HEXAGON_LIBHTP_DIR");
-  if (env_dir && *env_dir) {
-    candidates.emplace_back(env_dir);
+  {
+    std::lock_guard env_lock(htp_env_mu());
+    const char *env_dir = std::getenv("GGML_HEXAGON_LIBHTP_DIR");
+    if (env_dir && *env_dir) {
+      const fs::path env_path(env_dir);
+      if (is_valid_htp_search_dir(env_path)) {
+        candidates.emplace_back(env_path);
+      }
+    }
   }
   for (const auto &cand : candidates) {
     if (dir_contains_htp_skel(cand)) {
       std::error_code ec;
       fs::path canon = fs::canonical(cand, ec);
-      return ec ? fs::absolute(cand, ec) : canon;
+      fs::path out = ec ? fs::absolute(cand, ec) : canon;
+      if (is_valid_htp_search_dir(out))
+        return out;
     }
   }
   if (htp_runtime_dir && *htp_runtime_dir) {
     std::error_code ec;
     fs::path p(htp_runtime_dir);
-    if (fs::is_directory(p, ec)) {
+    if (is_valid_htp_search_dir(p) && fs::is_directory(p, ec)) {
       fs::path canon = fs::canonical(p, ec);
-      return ec ? fs::absolute(p, ec) : canon;
+      fs::path out = ec ? fs::absolute(p, ec) : canon;
+      if (is_valid_htp_search_dir(out))
+        return out;
     }
   }
   return {};
@@ -363,53 +552,93 @@ candidate_hexagon_plugin_paths(const char *htp_runtime_dir,
   return out;
 }
 
-std::string build_adsp_library_path(const fs::path &skel_dir) {
-  std::string dir = skel_dir.string();
-  while (dir.size() > 1 && (dir.back() == '/' || dir.back() == '\\')) {
-    dir.pop_back();
+std::string build_adsp_library_path(const fs::path &skel_dir,
+                                    const char *existing_path) {
+  std::vector<std::string> ordered;
+  auto push_unique = [&](std::string entry) {
+    while (entry.size() > 1 && (entry.back() == '/' || entry.back() == '\\')) {
+      entry.pop_back();
+    }
+    if (entry.empty() || contains_control_chars(entry) ||
+        entry.find(';') != std::string::npos) {
+      return;
+    }
+    if (std::find(ordered.begin(), ordered.end(), entry) == ordered.end()) {
+      ordered.push_back(std::move(entry));
+    }
+  };
+
+  if (!skel_dir.empty()) {
+    if (!is_valid_htp_search_dir(skel_dir))
+      return {};
+    push_unique(skel_dir.string());
   }
-  const std::string vendor_tail =
-      "/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/dsp";
-  if (dir.empty())
-    return vendor_tail;
-  return dir + ";" + vendor_tail;
+
+  if (existing_path && *existing_path) {
+    std::string cur(existing_path);
+    std::size_t pos = 0;
+    while (pos <= cur.size()) {
+      const std::size_t sep = cur.find(';', pos);
+      const std::size_t len =
+          (sep == std::string::npos) ? (cur.size() - pos) : (sep - pos);
+      if (len > 0) {
+        push_unique(cur.substr(pos, len));
+      }
+      if (sep == std::string::npos)
+        break;
+      pos = sep + 1;
+    }
+  }
+
+  for (const char *vendor : {"/vendor/lib/rfsa/adsp", "/vendor/dsp/cdsp",
+                             "/system/lib/rfsa/adsp", "/dsp"}) {
+    push_unique(vendor);
+  }
+
+  std::string joined;
+  for (std::size_t i = 0; i < ordered.size(); ++i) {
+    if (i > 0)
+      joined.push_back(';');
+    joined += ordered[i];
+  }
+  return joined;
 }
 
-void apply_htp_library_search_env(const fs::path &skel_dir) {
-  if (skel_dir.empty())
-    return;
+bool apply_htp_library_search_env(const fs::path &skel_dir) {
+  if (!is_valid_htp_search_dir(skel_dir))
+    return false;
   std::string clean_dir = skel_dir.string();
   while (clean_dir.size() > 1 &&
          (clean_dir.back() == '/' || clean_dir.back() == '\\')) {
     clean_dir.pop_back();
   }
-  const std::string adsp_path = build_adsp_library_path(clean_dir);
-  ::setenv("GGML_HEXAGON_LIBHTP_DIR", clean_dir.c_str(), 1);
-  ::setenv("ADSP_LIBRARY_PATH", adsp_path.c_str(), 1);
-  ::setenv("CDSP_LIBRARY_PATH", adsp_path.c_str(), 1);
-  ::setenv("CDSP1_LIBRARY_PATH", adsp_path.c_str(), 1);
-}
+  if (!is_valid_htp_search_dir(clean_dir))
+    return false;
 
-bool is_htp_sentinel_tripped(const fs::path &sentinel_path,
-                             std::string *reason_out) {
-  if (sentinel_path.empty())
-    return false;
-  std::error_code ec;
-  if (!fs::exists(sentinel_path, ec))
-    return false;
-  const std::string state = read_trimmed_file(sentinel_path);
-  if (state.rfind("CLEAN:", 0) == 0)
-    return false;
-  if (reason_out) {
-    *reason_out = state.empty() ? "corrupt_or_empty_sentinel" : state;
+  std::lock_guard env_lock(htp_env_mu());
+  ::setenv("GGML_HEXAGON_LIBHTP_DIR", clean_dir.c_str(), 1);
+  for (const char *var :
+       {"ADSP_LIBRARY_PATH", "CDSP_LIBRARY_PATH", "CDSP1_LIBRARY_PATH"}) {
+    const char *existing = std::getenv(var);
+    const std::string merged = build_adsp_library_path(clean_dir, existing);
+    if (merged.empty())
+      return false;
+    ::setenv(var, merged.c_str(), 1);
   }
   return true;
 }
 
+bool is_htp_sentinel_tripped(const fs::path &sentinel_path,
+                             std::string *reason_out) {
+  std::lock_guard lock(safe_mode_mu());
+  return is_htp_sentinel_tripped_locked(sentinel_path, reason_out);
+}
+
 bool arm_htp_probe_sentinel(const fs::path &sentinel_path,
                             const std::string &stage) {
-  if (sentinel_path.empty())
-    return true;
+  std::lock_guard lock(safe_mode_mu());
+  if (!is_allowed_sentinel_path(sentinel_path))
+    return false;
   const std::string payload =
       "PROBING:" + std::to_string(static_cast<long long>(::getpid())) + ":" +
       stage + "\n";
@@ -418,50 +647,273 @@ bool arm_htp_probe_sentinel(const fs::path &sentinel_path,
 
 bool trip_htp_probe_sentinel(const fs::path &sentinel_path,
                              const std::string &reason) {
-  if (sentinel_path.empty())
-    return true;
+  std::lock_guard lock(safe_mode_mu());
+  if (!is_allowed_sentinel_path(sentinel_path))
+    return false;
+  process_safe_mode_latched() = true;
+  const std::string key = normalize_sentinel_key(sentinel_path);
+  auto &refs = active_sentinel_refs();
+  if (refs.find(key) != refs.end()) {
+    tripped_active_keys().insert(key);
+  }
   return atomic_write_file(sentinel_path, "TRIPPED:" + reason + "\n");
 }
 
 bool clear_htp_probe_sentinel(const fs::path &sentinel_path) {
+  std::lock_guard lock(safe_mode_mu());
+  if (!is_allowed_sentinel_path(sentinel_path))
+    return false;
+  const std::string key = normalize_sentinel_key(sentinel_path);
+  auto &refs = active_sentinel_refs();
+  if (auto it = refs.find(key); it != refs.end() && it->second > 0) {
+    return false;
+  }
   return atomic_unlink_file(sentinel_path);
+}
+
+HtpSentinelGuard::HtpSentinelGuard(fs::path path, std::string key) noexcept
+    : path_(std::move(path)), key_(std::move(key)), armed_(true) {}
+
+HtpSentinelGuard::HtpSentinelGuard(HtpSentinelGuard &&other) noexcept
+    : path_(std::move(other.path_)), key_(std::move(other.key_)),
+      armed_(other.armed_) {
+  other.armed_ = false;
+}
+
+HtpSentinelGuard &
+HtpSentinelGuard::operator=(HtpSentinelGuard &&other) noexcept {
+  if (this != &other) {
+    release();
+    path_ = std::move(other.path_);
+    key_ = std::move(other.key_);
+    armed_ = other.armed_;
+    other.armed_ = false;
+  }
+  return *this;
+}
+
+HtpSentinelGuard::~HtpSentinelGuard() { release(); }
+
+void HtpSentinelGuard::release() noexcept {
+  if (!armed_)
+    return;
+  armed_ = false;
+  try {
+    std::lock_guard lock(safe_mode_mu());
+    auto &refs = active_sentinel_refs();
+    auto it = refs.find(key_);
+    if (it != refs.end()) {
+      if (it->second > 1) {
+        --it->second;
+        return;
+      }
+      refs.erase(it);
+    }
+    auto &tripped = tripped_active_keys();
+    if (tripped.erase(key_) > 0) {
+      return;
+    }
+    if (!path_.empty()) {
+      (void)atomic_unlink_file(path_);
+    }
+  } catch (...) {
+  }
+}
+
+HtpSentinelGuard
+HtpSentinelGuard::acquire(const fs::path &sentinel_path,
+                          const std::string &stage,
+                          bool *safe_mode_tripped_out,
+                          std::string *diagnostic_out) {
+  if (safe_mode_tripped_out)
+    *safe_mode_tripped_out = false;
+  if (diagnostic_out)
+    diagnostic_out->clear();
+
+  std::lock_guard lock(safe_mode_mu());
+  if (sentinel_path.empty()) {
+    if (process_safe_mode_latched()) {
+      if (safe_mode_tripped_out)
+        *safe_mode_tripped_out = true;
+      if (diagnostic_out)
+        *diagnostic_out = "htp_safe_mode_tripped:in_process_latch";
+    } else if (diagnostic_out) {
+      *diagnostic_out = "htp_sentinel_path_unavailable";
+    }
+    return {};
+  }
+  if (!is_allowed_sentinel_path(sentinel_path)) {
+    if (diagnostic_out)
+      *diagnostic_out = "htp_sentinel_path_invalid";
+    return {};
+  }
+
+  const std::string key = normalize_sentinel_key(sentinel_path);
+  auto &refs = active_sentinel_refs();
+  auto it = refs.find(key);
+  if (it != refs.end() && it->second > 0) {
+    if (tripped_active_keys().count(key) > 0) {
+      if (safe_mode_tripped_out)
+        *safe_mode_tripped_out = true;
+      if (diagnostic_out)
+        *diagnostic_out = "htp_safe_mode_tripped:active_trip";
+      return {};
+    }
+    std::error_code ec;
+    const fs::file_status st = fs::symlink_status(sentinel_path, ec);
+    if (st.type() == fs::file_type::symlink ||
+        st.type() == fs::file_type::directory) {
+      if (safe_mode_tripped_out)
+        *safe_mode_tripped_out = true;
+      if (diagnostic_out)
+        *diagnostic_out = "htp_safe_mode_tripped:symlink_sentinel";
+      return {};
+    }
+    if (ec || st.type() != fs::file_type::regular) {
+      const std::string payload =
+          "PROBING:" + std::to_string(static_cast<long long>(::getpid())) +
+          ":" + stage + "\n";
+      if (!atomic_write_file(sentinel_path, payload)) {
+        if (diagnostic_out)
+          *diagnostic_out = "htp_sentinel_write_failed";
+        return {};
+      }
+    }
+    ++it->second;
+    return HtpSentinelGuard(sentinel_path, key);
+  }
+
+  std::string tripped_reason;
+  bool is_symlink = false;
+  if (is_htp_sentinel_tripped_locked(sentinel_path, &tripped_reason,
+                                     &is_symlink)) {
+    if (safe_mode_tripped_out)
+      *safe_mode_tripped_out = true;
+    if (diagnostic_out)
+      *diagnostic_out = "htp_safe_mode_tripped:" + tripped_reason;
+    if (!is_symlink && tripped_reason.rfind("TRIPPED:", 0) != 0) {
+      (void)atomic_write_file(sentinel_path, "TRIPPED:" + tripped_reason + "\n");
+    }
+    process_safe_mode_latched() = true;
+    return {};
+  }
+
+  const std::string payload =
+      "PROBING:" + std::to_string(static_cast<long long>(::getpid())) + ":" +
+      stage + "\n";
+  if (!atomic_write_file(sentinel_path, payload)) {
+    if (diagnostic_out)
+      *diagnostic_out = "htp_sentinel_write_failed";
+    return {};
+  }
+
+  refs[key] = 1u;
+  return HtpSentinelGuard(sentinel_path, key);
+}
+
+bool run_guarded_htp_bringup(const fs::path &sentinel_path,
+                             const std::function<bool()> &load_backend,
+                             const std::function<bool()> &load_model,
+                             const std::function<bool()> &init_context,
+                             bool *safe_mode_tripped_out,
+                             std::string *diagnostic_out) {
+  auto guard = HtpSentinelGuard::acquire(sentinel_path, "htp_bringup",
+                                         safe_mode_tripped_out, diagnostic_out);
+  if (!guard.armed())
+    return false;
+  if (!load_backend || !load_backend()) {
+    if (diagnostic_out && diagnostic_out->empty())
+      *diagnostic_out = "htp_backend_load_failed";
+    return false;
+  }
+  if (!load_model || !load_model()) {
+    if (diagnostic_out && diagnostic_out->empty())
+      *diagnostic_out = "htp_model_load_failed";
+    return false;
+  }
+  if (!init_context || !init_context()) {
+    if (diagnostic_out && diagnostic_out->empty())
+      *diagnostic_out = "htp_context_init_failed";
+    return false;
+  }
+  return true;
 }
 
 int reset_htp_safe_mode(const char *htp_runtime_dir_or_path) {
   std::lock_guard lock(safe_mode_mu());
-  process_safe_mode_latched() = false;
+  auto &refs = active_sentinel_refs();
 
   if (!htp_runtime_dir_or_path || !*htp_runtime_dir_or_path) {
-    const fs::path env_sentinel = resolve_htp_sentinel_path(nullptr, nullptr);
-    if (!env_sentinel.empty() && !clear_htp_probe_sentinel(env_sentinel)) {
-      return -1;
+    fs::path env_sentinel;
+    {
+      std::lock_guard env_lock(htp_env_mu());
+      const char *env_dir = std::getenv("LINGER_HTP_STATE_DIR");
+      if (env_dir && *env_dir) {
+        env_sentinel = fs::path(env_dir) / kSentinelFilename;
+      }
+    }
+    if (!env_sentinel.empty()) {
+      if (!is_allowed_sentinel_path(env_sentinel))
+        return -1;
+      const std::string key = normalize_sentinel_key(env_sentinel);
+      if (auto it = refs.find(key); it != refs.end() && it->second > 0)
+        return -2;
+      if (!atomic_unlink_file(env_sentinel))
+        return -1;
+    }
+    if (refs.empty()) {
+      process_safe_mode_latched() = false;
     }
     return 0;
   }
 
   const fs::path input(htp_runtime_dir_or_path);
+  if (has_path_traversal(input))
+    return -1;
+
+  std::vector<fs::path> candidates;
   std::error_code ec;
-  bool ok = true;
-  if (fs::is_directory(input, ec)) {
-    ok = clear_htp_probe_sentinel(input / kSentinelFilename) && ok;
+  const fs::file_status st = fs::symlink_status(input, ec);
+  if (is_allowed_sentinel_path(input)) {
+    candidates.push_back(input);
+  } else if (!ec && st.type() == fs::file_type::directory) {
+    candidates.push_back(input / kSentinelFilename);
+  } else if (!ec && st.type() == fs::file_type::symlink) {
+    // Never follow a symlink pointing to an arbitrary non-sentinel path.
+    return -1;
   } else {
-    const std::string s = input.string();
-    const std::string suffix = ".sentinel";
-    if (s.size() >= suffix.size() &&
-        s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0) {
-      ok = clear_htp_probe_sentinel(input) && ok;
-    }
-    // Also clear sibling `<blacklist_path>.htp.sentinel` and
-    // `<dir>/.linger_htp_probe.sentinel` (handles non-existent dir paths too).
-    ok = clear_htp_probe_sentinel(fs::path(s + ".htp.sentinel")) && ok;
-    ok = clear_htp_probe_sentinel(input / kSentinelFilename) && ok;
+    // Treat as blacklist_path or not-yet-created runtime directory: only touch
+    // exact canonical `.linger_htp_probe.sentinel` / `.htp.sentinel` markers.
+    candidates.emplace_back(input.string() + kBlacklistSentinelSuffix);
+    candidates.push_back(input / kSentinelFilename);
+  }
+
+  for (const auto &cand : candidates) {
+    if (!is_allowed_sentinel_path(cand))
+      return -1;
+    const std::string key = normalize_sentinel_key(cand);
+    if (auto it = refs.find(key); it != refs.end() && it->second > 0)
+      return -2;
+  }
+
+  bool ok = true;
+  for (const auto &cand : candidates) {
+    ok = atomic_unlink_file(cand) && ok;
+  }
+  if (ok) {
+    process_safe_mode_latched() = false;
   }
   return ok ? 0 : -1;
+}
+
+std::uint64_t htp_probe_invocation_count() noexcept {
+  return probe_counter().load(std::memory_order_relaxed);
 }
 
 HtpProbeResult probe_htp_hardware(const char *blacklist_path,
                                   const char *htp_runtime_dir,
                                   const FastRpcProbeTransport *transport) {
+  probe_counter().fetch_add(1, std::memory_order_relaxed);
   HtpProbeResult res{};
   const fs::path sentinel =
       resolve_htp_sentinel_path(htp_runtime_dir, blacklist_path);
@@ -469,54 +921,20 @@ HtpProbeResult probe_htp_hardware(const char *blacklist_path,
   const fs::path skel_dir = resolve_htp_skel_dir(htp_runtime_dir);
   res.skel_dir = skel_dir.string();
 
-  std::lock_guard lock(safe_mode_mu());
-
-  // 1. Check persistent crash-loop sentinel BEFORE ever touching libcdsprpc.so!
-  std::string tripped_reason;
-  if (is_htp_sentinel_tripped(sentinel, &tripped_reason)) {
-    res.safe_mode_tripped = true;
+  // Fail closed: NEVER invoke dlopen("libcdsprpc.so") / remote_handle_control
+  // unless a valid writable crash-loop sentinel file is durably armed on disk.
+  bool tripped = false;
+  std::string guard_diag;
+  auto guard = HtpSentinelGuard::acquire(sentinel, "fastrpc_probe", &tripped,
+                                         &guard_diag);
+  if (!guard.armed()) {
+    res.safe_mode_tripped = tripped;
     res.htp_available = false;
     res.arch_tag = "none";
-    res.diagnostic = "htp_safe_mode_tripped:" + tripped_reason;
-    // Persist explicit TRIPPED marker so subsequent boots stay latched even
-    // after initial PROBING detection, until reset_htp_safe_mode() is called.
-    if (tripped_reason.rfind("TRIPPED:", 0) != 0) {
-      (void)trip_htp_probe_sentinel(sentinel, tripped_reason);
-    }
-    process_safe_mode_latched() = true;
+    res.diagnostic =
+        guard_diag.empty() ? "htp_sentinel_guard_unavailable" : guard_diag;
     return res;
   }
-  if (sentinel.empty() && process_safe_mode_latched()) {
-    res.safe_mode_tripped = true;
-    res.htp_available = false;
-    res.arch_tag = "none";
-    res.diagnostic = "htp_safe_mode_tripped:in_process_latch";
-    return res;
-  }
-
-  // 2. Atomically arm persistent sentinel BEFORE invoking dlopen/FastRPC.
-  if (!sentinel.empty()) {
-    if (!arm_htp_probe_sentinel(sentinel, "fastrpc_probe")) {
-      // Fail-safe: if sentinel cannot be durably persisted, refuse unguarded
-      // FastRPC dlopen to guarantee zero crash-loop risk.
-      res.htp_available = false;
-      res.arch_tag = "none";
-      res.diagnostic = "htp_sentinel_write_failed";
-      return res;
-    }
-  }
-
-  // RAII cleanup: removes sentinel on normal exit (crash/SIGSEGV bypasses this
-  // destructor and leaves PROBING:... durably on disk for next startup!).
-  struct SentinelDisarm {
-    fs::path path;
-    bool active = false;
-    ~SentinelDisarm() {
-      if (active && !path.empty()) {
-        (void)clear_htp_probe_sentinel(path);
-      }
-    }
-  } disarm{sentinel, !sentinel.empty()};
 
   FastRpcProbeTransport owned_transport;
   const FastRpcProbeTransport *active_transport = transport;
@@ -631,9 +1049,15 @@ HtpProbeResult probe_htp_hardware(const char *blacklist_path,
 HtpPartitionPlan plan_htp_session_partition(const HtpPartitionInput &input) {
   HtpPartitionPlan plan{};
   const std::uint32_t arch = normalize_supported_htp_arch(input.arch_version);
-  const HtpArchSpec spec = htp_arch_spec(arch ? arch : 73u);
+  const std::uint32_t eff_arch = arch ? arch : 73u;
+  const HtpArchSpec spec = htp_arch_spec(eff_arch);
 
   plan.per_session_va_limit_bytes = spec.pd_va_limit_bytes;
+  plan.recommended_vmem_mb = static_cast<std::uint32_t>(
+      plan.per_session_va_limit_bytes / (1024ull * 1024ull));
+  const std::uint64_t safe_budget_bytes =
+      (eff_arch < 75u) ? kHtpSessionSafeBudgetV73Bytes
+                       : kHtpSessionSafeBudgetV75PlusBytes;
   plan.enable_dma64 = spec.supports_dma64;
   plan.recommended_vtcm_mb = spec.default_vtcm_mb ? spec.default_vtcm_mb : 8u;
   plan.oppoll_ms = 50u;
@@ -651,27 +1075,36 @@ HtpPartitionPlan plan_htp_session_partition(const HtpPartitionInput &input) {
       (plan.estimated_total_bytes <= 2048ull * 1024ull * 1024ull);
 
   const bool allow_multi =
-      spec.supports_multi_session && !(input.is_android && arch < 75u);
+      spec.supports_multi_session && !(input.is_android && eff_arch < 75u);
   const std::uint32_t max_sessions =
-      std::clamp<std::uint32_t>(input.max_sessions_cap, 1u, 4u);
+      std::clamp<std::uint32_t>(input.max_sessions_cap, 1u, kHtpMaxSessions);
 
   if (!allow_multi) {
     plan.session_count = 1u;
     plan.devices_spec = "HTP0:0";
     plan.estimated_per_session_bytes = plan.estimated_total_bytes;
-    plan.uses_dynamic_vmem_paging =
-        plan.estimated_total_bytes > kHtpSessionSafeBudgetBytes;
     plan.weights_within_pd_limit =
-        plan.estimated_per_session_bytes <= plan.per_session_va_limit_bytes ||
-        plan.uses_dynamic_vmem_paging;
+        (plan.estimated_per_session_bytes <= plan.per_session_va_limit_bytes);
+    plan.uses_dynamic_vmem_paging =
+        plan.weights_within_pd_limit &&
+        (plan.estimated_per_session_bytes > safe_budget_bytes);
+    if (!plan.weights_within_pd_limit) {
+      const std::uint64_t need_mb =
+          (plan.estimated_per_session_bytes + (1024ull * 1024ull) - 1ull) /
+          (1024ull * 1024ull);
+      plan.fallback_reason =
+          "htp_pd_va_limit_exceeded:single_session_need_" +
+          std::to_string(need_mb) + "MiB_limit_" +
+          std::to_string(plan.recommended_vmem_mb) + "MiB";
+    }
     return plan;
   }
 
   std::uint32_t needed = 1u;
-  if (plan.estimated_total_bytes > kHtpSessionSafeBudgetBytes) {
+  if (plan.estimated_total_bytes > safe_budget_bytes) {
     const std::uint64_t raw_needed =
-        (plan.estimated_total_bytes + kHtpSessionSafeBudgetBytes - 1ull) /
-        kHtpSessionSafeBudgetBytes;
+        (plan.estimated_total_bytes + safe_budget_bytes - 1ull) /
+        safe_budget_bytes;
     needed = static_cast<std::uint32_t>(
         std::min<std::uint64_t>(raw_needed, max_sessions));
   }
@@ -679,10 +1112,21 @@ HtpPartitionPlan plan_htp_session_partition(const HtpPartitionInput &input) {
   plan.estimated_per_session_bytes =
       (plan.estimated_total_bytes + plan.session_count - 1u) /
       plan.session_count;
-  plan.uses_dynamic_vmem_paging =
-      plan.estimated_per_session_bytes > kHtpSessionSafeBudgetBytes;
   plan.weights_within_pd_limit =
-      plan.estimated_per_session_bytes <= plan.per_session_va_limit_bytes;
+      (plan.estimated_per_session_bytes <= plan.per_session_va_limit_bytes);
+  plan.uses_dynamic_vmem_paging =
+      plan.weights_within_pd_limit &&
+      (plan.estimated_per_session_bytes > safe_budget_bytes);
+  if (!plan.weights_within_pd_limit) {
+    const std::uint64_t per_mb =
+        (plan.estimated_per_session_bytes + (1024ull * 1024ull) - 1ull) /
+        (1024ull * 1024ull);
+    plan.fallback_reason =
+        "htp_pd_va_limit_exceeded:sessions_" +
+        std::to_string(plan.session_count) + "_per_session_" +
+        std::to_string(per_mb) + "MiB_limit_" +
+        std::to_string(plan.recommended_vmem_mb) + "MiB";
+  }
 
   std::ostringstream devs;
   for (std::uint32_t i = 0; i < plan.session_count; ++i) {
@@ -694,19 +1138,45 @@ HtpPartitionPlan plan_htp_session_partition(const HtpPartitionInput &input) {
   return plan;
 }
 
+bool can_use_htp_for_model(const HtpProbeResult &probe,
+                           const HtpPartitionPlan &plan,
+                           std::string *reason_out) {
+  auto fail = [&](std::string msg) {
+    if (reason_out)
+      *reason_out = std::move(msg);
+    return false;
+  };
+  if (probe.safe_mode_tripped)
+    return fail("htp_safe_mode_tripped");
+  if (!probe.htp_available)
+    return fail(probe.diagnostic.empty() ? "htp_unavailable" : probe.diagnostic);
+  if (!probe.skel_present)
+    return fail("htp_skel_missing");
+  if (!plan.weights_within_pd_limit)
+    return fail(plan.fallback_reason.empty() ? "htp_pd_va_limit_exceeded"
+                                             : plan.fallback_reason);
+  if (reason_out)
+    reason_out->clear();
+  return true;
+}
+
 void apply_htp_partition_env(const HtpPartitionPlan &plan) {
+  std::lock_guard env_lock(htp_env_mu());
   if (!plan.devices_spec.empty()) {
-    ::setenv("GGML_HEXAGON_DEVICES", plan.devices_spec.c_str(), 1);
+    set_env_if_unset_locked("GGML_HEXAGON_DEVICES", plan.devices_spec.c_str());
   }
-  ::setenv("GGML_HEXAGON_DMA64", plan.enable_dma64 ? "1" : "0", 1);
-  ::setenv("GGML_HEXAGON_HOSTBUF", plan.enable_hostbuf ? "1" : "0", 1);
-  if (!std::getenv("GGML_HEXAGON_POWER_MODE") && plan.power_mode) {
-    ::setenv("GGML_HEXAGON_POWER_MODE", plan.power_mode, 1);
+  set_env_if_unset_locked("GGML_HEXAGON_DMA64", plan.enable_dma64 ? "1" : "0");
+  set_env_if_unset_locked("GGML_HEXAGON_HOSTBUF",
+                          plan.enable_hostbuf ? "1" : "0");
+  if (plan.recommended_vmem_mb > 0) {
+    const std::string vmem = std::to_string(plan.recommended_vmem_mb) + "M";
+    set_env_if_unset_locked("GGML_HEXAGON_VMEM", vmem.c_str());
   }
-  if (!std::getenv("GGML_HEXAGON_OPPOLL")) {
-    const std::string oppoll = std::to_string(plan.oppoll_ms);
-    ::setenv("GGML_HEXAGON_OPPOLL", oppoll.c_str(), 1);
+  if (plan.power_mode) {
+    set_env_if_unset_locked("GGML_HEXAGON_POWER_MODE", plan.power_mode);
   }
+  const std::string oppoll = std::to_string(plan.oppoll_ms);
+  set_env_if_unset_locked("GGML_HEXAGON_OPPOLL", oppoll.c_str());
 }
 
 bool is_htp_native_weight_ggml_type(std::uint32_t ggml_type) noexcept {

@@ -164,16 +164,25 @@ run_or_print() {
   fi
 }
 
+if [[ "$REMOTE_DIR" == *";"* ]]; then
+  echo "ERROR: --remote-dir must not contain ';'" >&2
+  exit 64
+fi
+
 ADSP_SEARCH="$REMOTE_DIR/htp;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/dsp"
 
-REMOTE_ENV=(
+BASE_REMOTE_ENV=(
   env
   "LD_LIBRARY_PATH=$REMOTE_DIR"
+  "KMP_AFFINITY=disabled"
+)
+
+REMOTE_ENV=(
+  "${BASE_REMOTE_ENV[@]}"
   "GGML_HEXAGON_LIBHTP_DIR=$REMOTE_DIR/htp"
   "ADSP_LIBRARY_PATH=$ADSP_SEARCH"
   "CDSP_LIBRARY_PATH=$ADSP_SEARCH"
   "CDSP1_LIBRARY_PATH=$ADSP_SEARCH"
-  "KMP_AFFINITY=disabled"
 )
 if [[ -n "$HTP_DEVICES" ]]; then
   REMOTE_ENV+=("GGML_HEXAGON_DEVICES=$HTP_DEVICES")
@@ -249,7 +258,11 @@ run_single_backend() {
   fi
 
   local cmd
-  cmd="$(join_command "${REMOTE_ENV[@]}" "$REMOTE_DIR/linger-infer-bench" "${flags[@]}")"
+  if [[ "$mode" == "htp" || "$mode" == "auto" ]]; then
+    cmd="$(join_command "${REMOTE_ENV[@]}" "$REMOTE_DIR/linger-infer-bench" "${flags[@]}")"
+  else
+    cmd="$(join_command "${BASE_REMOTE_ENV[@]}" "$REMOTE_DIR/linger-infer-bench" "${flags[@]}")"
+  fi
   run_or_print "${ADB[@]}" shell "$cmd"
 
   if [[ -n "$JSON_OUT" ]]; then

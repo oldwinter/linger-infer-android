@@ -23,12 +23,21 @@ constexpr std::uint32_t kFastRpcAttrVtcmCount = 5u;       // VTCM_COUNT
 constexpr std::uint32_t kFastRpcAttrArchVer = 6u;         // ARCH_VER
 constexpr std::uint32_t kFastRpcAttrHmxDepth = 7u;        // HMX_SUPPORT_DEPTH
 
-// Hexagon User PD virtual address ceiling (3.5 GiB on v75+, 3.0 GiB on v73).
-constexpr std::uint64_t kHtpPdVaLimitV75PlusBytes = 3584ull * 1024ull * 1024ull;
+// Upstream ggml-hexagon maximum sessions per process (GGML_HEXAGON_MAX_SESSIONS).
+constexpr std::uint32_t kHtpMaxSessions = 16u;
+// Upstream ggml-hexagon per-session VMEM / PD VA ceiling:
+// HTP_OP_MAX_VMEM_DEFAULT (3355443200 = 3200 MiB) on v75+ and 3000 MiB on v73,
+// staying safely inside the 3.5 GiB Hexagon User PD virtual address limit.
+constexpr std::uint64_t kHtpPdVaLimitV75PlusBytes = 3200ull * 1024ull * 1024ull;
 constexpr std::uint64_t kHtpPdVaLimitV73Bytes = 3000ull * 1024ull * 1024ull;
-// Conservative per-session weight+KV budget leaving ~1 GiB headroom for
+// Conservative per-session weight+KV planning targets leaving headroom for
 // compute buffers, runtime repacking, and FastRPC descriptor overhead.
-constexpr std::uint64_t kHtpSessionSafeBudgetBytes = 2560ull * 1024ull * 1024ull;
+constexpr std::uint64_t kHtpSessionSafeBudgetV75PlusBytes =
+    2560ull * 1024ull * 1024ull;
+constexpr std::uint64_t kHtpSessionSafeBudgetV73Bytes =
+    2400ull * 1024ull * 1024ull;
+constexpr std::uint64_t kHtpSessionSafeBudgetBytes =
+    kHtpSessionSafeBudgetV75PlusBytes;
 // Qualcomm CDSP FastRPC kernel watchdog hard timeout (10 seconds).
 constexpr std::uint64_t kHtpDspWatchdogHardMs = 10000ull;
 
@@ -114,15 +123,24 @@ std::vector<std::string>
 candidate_hexagon_plugin_paths(const char *htp_runtime_dir,
                                const void *anchor_symbol = nullptr);
 
+// Returns true iff `dir` is non-empty and free of FastRPC delimiter (`;`) and
+// ASCII control characters (`< 0x20`, `\r`, `\n`, `\0`).
+bool is_valid_htp_search_dir(const std::filesystem::path &dir) noexcept;
+
 // Formats standard Qualcomm FastRPC semicolon-separated library search path
-// prepending `skel_dir` ahead of vendor DSP paths.
-std::string build_adsp_library_path(const std::filesystem::path &skel_dir);
+// prepending `skel_dir` ahead of any existing custom entries and vendor DSP
+// paths without duplicates. Returns empty string if `skel_dir` is invalid.
+std::string build_adsp_library_path(const std::filesystem::path &skel_dir,
+                                    const char *existing_path = nullptr);
 
-// Applies `GGML_HEXAGON_LIBHTP_DIR`, `ADSP_LIBRARY_PATH`, `CDSP_LIBRARY_PATH`,
-// and `CDSP1_LIBRARY_PATH` in the current process environment.
-void apply_htp_library_search_env(const std::filesystem::path &skel_dir);
+// Synchronized update of `GGML_HEXAGON_LIBHTP_DIR`, `ADSP_LIBRARY_PATH`,
+// `CDSP_LIBRARY_PATH`, and `CDSP1_LIBRARY_PATH`, preserving existing custom
+// entries. Returns false without mutating environment if `skel_dir` is empty
+// or contains invalid delimiter/control characters.
+bool apply_htp_library_search_env(const std::filesystem::path &skel_dir);
 
-// Crash-loop circuit breaker helpers (atomic temp+fsync+rename+dir fsync).
+// Thread-safe crash-loop circuit breaker helpers (atomic temp+fsync+rename+dir
+// fsync). All sentinel writes fail closed on empty, traversal, or symlink paths.
 bool is_htp_sentinel_tripped(const std::filesystem::path &sentinel_path,
                              std::string *reason_out = nullptr);
 bool arm_htp_probe_sentinel(const std::filesystem::path &sentinel_path,
@@ -131,21 +149,68 @@ bool trip_htp_probe_sentinel(const std::filesystem::path &sentinel_path,
                              const std::string &reason);
 bool clear_htp_probe_sentinel(const std::filesystem::path &sentinel_path);
 
+// Thread-safe, reference-counted RAII crash-loop sentinel guard.
+// Fails closed if sentinel_path is empty, contains `..` traversal segments, is
+// a symlink, cannot be durably written, or already holds an uncleared crash
+// sentinel. While active, the sentinel remains durably on disk and cannot be
+// prematurely removed by concurrent probes or reset_htp_safe_mode().
+class HtpSentinelGuard {
+public:
+  HtpSentinelGuard() = default;
+  ~HtpSentinelGuard();
+  HtpSentinelGuard(HtpSentinelGuard &&other) noexcept;
+  HtpSentinelGuard &operator=(HtpSentinelGuard &&other) noexcept;
+  HtpSentinelGuard(const HtpSentinelGuard &) = delete;
+  HtpSentinelGuard &operator=(const HtpSentinelGuard &) = delete;
+
+  static HtpSentinelGuard acquire(const std::filesystem::path &sentinel_path,
+                                  const std::string &stage,
+                                  bool *safe_mode_tripped_out = nullptr,
+                                  std::string *diagnostic_out = nullptr);
+
+  bool armed() const noexcept { return armed_; }
+  const std::filesystem::path &path() const noexcept { return path_; }
+  void release() noexcept;
+
+private:
+  HtpSentinelGuard(std::filesystem::path path, std::string key) noexcept;
+  std::filesystem::path path_;
+  std::string key_;
+  bool armed_ = false;
+};
+
+// Executes the three-stage Hexagon bring-up sequence (backend load -> model
+// load -> context/session init) under one HtpSentinelGuard so the sentinel
+// stays armed on disk across lazy FastRPC session allocation.
+bool run_guarded_htp_bringup(const std::filesystem::path &sentinel_path,
+                             const std::function<bool()> &load_backend,
+                             const std::function<bool()> &load_model,
+                             const std::function<bool()> &init_context,
+                             bool *safe_mode_tripped_out = nullptr,
+                             std::string *diagnostic_out = nullptr);
+
 // Resets HTP safe-mode sentinel (accepts htp_runtime_dir, blacklist_path,
-// direct sentinel file path, or nullptr for env/in-process reset).
+// exact sentinel file path, or nullptr for env/in-process reset). Rejects `..`
+// path traversal, removes dangling symlinks without following targets, and
+// returns -2 if an active guarded HTP probe/bring-up is in progress on that
+// sentinel path.
 int reset_htp_safe_mode(const char *htp_runtime_dir_or_path);
 
+// Process-wide counter of probe_htp_hardware() invocations (for diagnostics &
+// verifying probe deduplication).
+std::uint64_t htp_probe_invocation_count() noexcept;
+
 // Probes Hexagon HTP hardware guarded by the persistent crash-loop sentinel.
-// Before invoking `open_driver` / FastRPC queries, atomically writes a PROBING
-// sentinel; removes it immediately after the probe finishes cleanly. If a prior
-// crash left an uncleared sentinel, skips FastRPC completely and sets
-// `safe_mode_tripped = true`.
+// Fails closed (0 calls to open_driver / libcdsprpc.so) when no writable
+// sentinel path resolves or when a prior crash left an uncleared sentinel.
 HtpProbeResult probe_htp_hardware(const char *blacklist_path,
                                   const char *htp_runtime_dir,
                                   const FastRpcProbeTransport *transport = nullptr);
 
 // Multi-HTP session partitioning & runtime tuning plan for large-weight and
-// long-context workloads staying safely under the 3.5 GiB Hexagon PD VA limit.
+// long-context workloads staying safely under upstream per-session VMEM limits
+// (3000 MiB on v73, 3200 MiB HTP_OP_MAX_VMEM_DEFAULT on v75+, up to 16
+// sessions) inside the 3.5 GiB Hexagon PD VA limit.
 struct HtpPartitionInput {
   std::uint32_t arch_version = 0;  // 73, 75, 79, 81, 85
   std::uint64_t model_weight_bytes = 0;
@@ -153,13 +218,14 @@ struct HtpPartitionInput {
   LingerKvCacheQuant kv_quant = LINGER_KV_Q8_0;
   bool engram_cpu_offload = false;
   bool is_android = true;
-  std::uint32_t max_sessions_cap = 4;
+  std::uint32_t max_sessions_cap = kHtpMaxSessions;
 };
 
 struct HtpPartitionPlan {
   std::uint32_t session_count = 1;
   std::string devices_spec = "HTP0:0";  // Value for GGML_HEXAGON_DEVICES
   std::uint64_t per_session_va_limit_bytes = kHtpPdVaLimitV75PlusBytes;
+  std::uint32_t recommended_vmem_mb = 3200;
   std::uint64_t estimated_total_bytes = 0;
   std::uint64_t estimated_per_session_bytes = 0;
   bool uses_dynamic_vmem_paging = false;
@@ -170,12 +236,20 @@ struct HtpPartitionPlan {
   const char *power_mode = "sustained_high_performance";
   bool kv_quant_native_q8_recommended = true;
   bool weights_within_pd_limit = true;
+  std::string fallback_reason;
 };
 
 HtpPartitionPlan plan_htp_session_partition(const HtpPartitionInput &input);
 
-// Exports partition/DMA/VTCM/power-mode environment variables consumed by
-// `ggml-hexagon` before loading `libggml-hexagon.so`.
+// Returns true iff hardware probe + skels + PD VA partition plan allow safe
+// HTP execution without overflowing per-session max_vmem.
+bool can_use_htp_for_model(const HtpProbeResult &probe,
+                           const HtpPartitionPlan &plan,
+                           std::string *reason_out = nullptr);
+
+// Synchronized export of partition/VMEM/DMA/power-mode environment variables
+// consumed by `ggml-hexagon` before loading `libggml-hexagon.so`, preserving
+// any non-empty pre-existing user environment overrides.
 void apply_htp_partition_env(const HtpPartitionPlan &plan);
 
 // Checks whether a GGUF quant type is natively accelerated on Hexagon HTP

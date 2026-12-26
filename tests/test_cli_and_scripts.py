@@ -98,6 +98,15 @@ def main() -> int:
     assert "--probe-hardware" in sd_remote_flat, res.stdout
     assert "--reset-htp-safe-mode" in sd_remote_flat, res.stdout
     assert "--backend" in sd_remote_flat and "htp" in sd_remote_flat and "vulkan" in sd_remote_flat and "cpu" in sd_remote_flat, res.stdout
+    # Vulkan and CPU runs in --compare-backends must not be polluted with HTP device overrides
+    for cmd_tokens in sd_remote_tokens:
+        if "--backend" in cmd_tokens:
+            b_idx = cmd_tokens.index("--backend")
+            mode = cmd_tokens[b_idx + 1]
+            if mode in ("vulkan", "cpu"):
+                assert not any(t.startswith("GGML_HEXAGON_DEVICES=") for t in cmd_tokens), cmd_tokens
+            elif mode == "htp":
+                assert "GGML_HEXAGON_DEVICES=HTP0:0,HTP0:1" in cmd_tokens, cmd_tokens
     assert "pull /data/local/tmp/linger-infer-htp/bench_htp.json sd_report_htp.json" in res.stdout, res.stdout
     assert "pull /data/local/tmp/linger-infer-htp/bench_vulkan.json sd_report_vulkan.json" in res.stdout, res.stdout
     assert "pull /data/local/tmp/linger-infer-htp/bench_cpu.json sd_report_cpu.json" in res.stdout, res.stdout
@@ -118,7 +127,29 @@ def main() -> int:
     assert "--preset minicpm5-15b" in remote_joined, res.stdout
     assert "--ram-budget-mb 2560" in remote_joined, res.stdout
     assert "--park-test-mb 1024" in remote_joined, res.stdout
+    assert "libggml-hexagon.so" not in res.stdout, res.stdout
     assert "pull /data/local/tmp/linger-infer/bench_report.json out.json" in res.stdout
+
+    # [P3-3] adb-bench.sh --backend htp / --htp-runtime-dir pushes libggml-hexagon.so + sets ADSP env
+    res = run([
+        "bash", str(ADB_BENCH), "--dry-run",
+        "--backend", "htp",
+        "--htp-runtime-dir", "local_htp_skels",
+        "--model", "qwen4.gguf",
+    ])
+    assert res.returncode == 0, res.stderr
+    assert "push build-android/libggml-hexagon.so /data/local/tmp/linger-infer/libggml-hexagon.so" in res.stdout, res.stdout
+    assert "push local_htp_skels/. /data/local/tmp/linger-infer/htp/" in res.stdout, res.stdout
+    htp_adb_lines = [shlex.split(line) for line in res.stdout.strip().splitlines()]
+    htp_adb_remote = [
+        tok
+        for tokens in htp_adb_lines
+        if len(tokens) >= 3 and tokens[1] == "shell"
+        for tok in shlex.split(tokens[-1])
+    ]
+    assert "GGML_HEXAGON_LIBHTP_DIR=/data/local/tmp/linger-infer/htp" in htp_adb_remote, res.stdout
+    assert any(t.startswith("ADSP_LIBRARY_PATH=/data/local/tmp/linger-infer/htp;") for t in htp_adb_remote), res.stdout
+    assert "--backend" in htp_adb_remote and "htp" in htp_adb_remote, res.stdout
 
     res = run([
         "bash", str(ADB_BENCH), "--dry-run",

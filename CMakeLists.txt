@@ -104,9 +104,16 @@ if(LINGER_ENABLE_LLAMA)
   # Retain all ggml-base C API symbols in liblinger_infer.so so an optional
   # dynamically loaded libggml-hexagon.so shares the exact single ggml-base
   # instance (preserving multi-buffer identity and unified logging).
-  target_link_libraries(linger_infer PRIVATE
-    -Wl,--whole-archive ggml-base -Wl,--no-whole-archive
-    llama mtmd)
+  if(APPLE)
+    target_link_libraries(linger_infer PRIVATE
+      -Wl,-force_load,$<TARGET_FILE:ggml-base>
+      llama mtmd)
+    add_dependencies(linger_infer ggml-base)
+  else()
+    target_link_libraries(linger_infer PRIVATE
+      -Wl,--whole-archive ggml-base -Wl,--no-whole-archive
+      llama mtmd)
+  endif()
 endif()
 if(ANDROID)
   target_link_options(linger_infer PRIVATE -Wl,-z,max-page-size=16384)

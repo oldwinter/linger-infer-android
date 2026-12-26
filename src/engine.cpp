@@ -454,9 +454,15 @@ bool is_gguf_file(const fs::path &path) {
 }
 
 ggml_backend_reg_t try_load_hexagon_backend(
-    const char *htp_runtime_dir, const fs::path &sentinel_path,
+    const char *htp_runtime_dir,
+    const linger::hexagon::HtpSentinelGuard &armed_guard,
     std::vector<ggml_backend_dev_t> &htp_devs_out) {
   htp_devs_out.clear();
+  // Fail closed: NEVER dlopen/use libggml-hexagon.so without a live, durably
+  // armed crash-loop sentinel held by the caller across model & context init.
+  if (!armed_guard.armed()) {
+    return nullptr;
+  }
   auto collect_htp_devs = [&](ggml_backend_reg_t reg) {
     if (!reg)
       return false;
@@ -473,23 +479,6 @@ ggml_backend_reg_t try_load_hexagon_backend(
   if (collect_htp_devs(existing)) {
     return existing;
   }
-
-  // Arm persistent crash-loop sentinel BEFORE dlopen/init of libggml-hexagon.so
-  // so a SIGSEGV inside vendor FastRPC during plugin registration trips safe
-  // mode on next startup.
-  if (!sentinel_path.empty() &&
-      !linger::hexagon::arm_htp_probe_sentinel(sentinel_path,
-                                               "load_hexagon_plugin")) {
-    return nullptr;
-  }
-  struct SentinelDisarm {
-    fs::path path;
-    ~SentinelDisarm() {
-      if (!path.empty()) {
-        (void)linger::hexagon::clear_htp_probe_sentinel(path);
-      }
-    }
-  } disarm{sentinel_path};
 
   const auto candidates = linger::hexagon::candidate_hexagon_plugin_paths(
       htp_runtime_dir, reinterpret_cast<const void *>(&linger_infer_abi_version));
@@ -643,9 +632,10 @@ extern "C" int linger_infer_reset_htp_safe_mode(const char *htp_runtime_dir) {
   }
 }
 
-extern "C" int linger_infer_probe_hardware_ex(const char *blacklist_path,
-                                              const char *htp_runtime_dir,
-                                              LingerHardwareProbeResult *out) {
+int probe_hardware_internal(const char *blacklist_path,
+                            const char *htp_runtime_dir,
+                            bool include_htp_probe,
+                            LingerHardwareProbeResult *out) {
   try {
     if (!out ||
         !output_ok_versioned(out, LINGER_INFER_HARDWARE_PROBE_RESULT_V1_MIN_SIZE,
@@ -757,25 +747,27 @@ extern "C" int linger_infer_probe_hardware_ex(const char *blacklist_path,
       std::strncpy(result.active_backend, "vulkan",
                    sizeof(result.active_backend) - 1);
 
-    // Dynamic Qualcomm FastRPC Hexagon HTP probe protected by persistent
-    // crash-loop circuit breaker sentinel.
-    const auto htp_probe =
-        linger::hexagon::probe_htp_hardware(blacklist_path, htp_runtime_dir);
-    result.htp_available = htp_probe.htp_available ? 1u : 0u;
-    result.htp_safe_mode_tripped = htp_probe.safe_mode_tripped ? 1u : 0u;
-    result.htp_dma64_supported = htp_probe.dma64_supported ? 1u : 0u;
-    result.htp_multi_session_supported =
-        htp_probe.multi_session_supported ? 1u : 0u;
-    result.htp_vtcm_mb = htp_probe.vtcm_mb;
-    result.htp_hvx_count = htp_probe.hvx_count;
-    std::strncpy(result.htp_arch_detected, htp_probe.arch_tag.c_str(),
-                 sizeof(result.htp_arch_detected) - 1);
-    std::strncpy(result.htp_soc_name, htp_probe.soc_name.c_str(),
-                 sizeof(result.htp_soc_name) - 1);
-    if (htp_probe.htp_available && !htp_probe.safe_mode_tripped &&
-        htp_probe.skel_present) {
-      std::strncpy(result.active_backend, "hexagon-htp",
-                   sizeof(result.active_backend) - 1);
+    if (include_htp_probe) {
+      // Dynamic Qualcomm FastRPC Hexagon HTP probe protected by persistent
+      // crash-loop circuit breaker sentinel (fails closed if no sentinel path).
+      const auto htp_probe =
+          linger::hexagon::probe_htp_hardware(blacklist_path, htp_runtime_dir);
+      result.htp_available = htp_probe.htp_available ? 1u : 0u;
+      result.htp_safe_mode_tripped = htp_probe.safe_mode_tripped ? 1u : 0u;
+      result.htp_dma64_supported = htp_probe.dma64_supported ? 1u : 0u;
+      result.htp_multi_session_supported =
+          htp_probe.multi_session_supported ? 1u : 0u;
+      result.htp_vtcm_mb = htp_probe.vtcm_mb;
+      result.htp_hvx_count = htp_probe.hvx_count;
+      std::strncpy(result.htp_arch_detected, htp_probe.arch_tag.c_str(),
+                   sizeof(result.htp_arch_detected) - 1);
+      std::strncpy(result.htp_soc_name, htp_probe.soc_name.c_str(),
+                   sizeof(result.htp_soc_name) - 1);
+      if (htp_probe.htp_available && !htp_probe.safe_mode_tripped &&
+          htp_probe.skel_present) {
+        std::strncpy(result.active_backend, "hexagon-htp",
+                     sizeof(result.active_backend) - 1);
+      }
     }
 
     copy_output_versioned(out, result,
@@ -785,6 +777,12 @@ extern "C" int linger_infer_probe_hardware_ex(const char *blacklist_path,
   } catch (...) {
     return -99;
   }
+}
+
+extern "C" int linger_infer_probe_hardware_ex(const char *blacklist_path,
+                                              const char *htp_runtime_dir,
+                                              LingerHardwareProbeResult *out) {
+  return probe_hardware_internal(blacklist_path, htp_runtime_dir, true, out);
 }
 
 extern "C" int linger_infer_probe_hardware(const char *blacklist_path,
@@ -980,27 +978,56 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
         params.accelerator == LINGER_ACCELERATOR_AUTO ? handle->accelerator
                                                       : params.accelerator;
 
-    const auto htp_skel_dir =
-        linger::hexagon::resolve_htp_skel_dir(effective_htp_dir.c_str());
-    if (!htp_skel_dir.empty()) {
-      linger::hexagon::apply_htp_library_search_env(htp_skel_dir);
-    }
-
+    const bool htp_candidate =
+        (requested_accelerator == LINGER_ACCELERATOR_NPU_HTP ||
+         requested_accelerator == LINGER_ACCELERATOR_AUTO);
+    fs::path htp_skel_dir;
+    fs::path htp_sentinel;
     linger::hexagon::HtpProbeResult htp_probe{};
-    if (requested_accelerator != LINGER_ACCELERATOR_CPU &&
-        requested_accelerator != LINGER_ACCELERATOR_GPU_VULKAN) {
-      htp_probe = linger::hexagon::probe_htp_hardware(
-          handle->blacklist_path.empty() ? nullptr
-                                         : handle->blacklist_path.c_str(),
-          effective_htp_dir.empty() ? nullptr : effective_htp_dir.c_str());
+    if (htp_candidate) {
+      const char *bl_cstr = handle->blacklist_path.empty()
+                                ? nullptr
+                                : handle->blacklist_path.c_str();
+      const char *htp_cstr =
+          effective_htp_dir.empty() ? nullptr : effective_htp_dir.c_str();
+      htp_sentinel =
+          linger::hexagon::resolve_htp_sentinel_path(htp_cstr, bl_cstr);
+      htp_skel_dir = linger::hexagon::resolve_htp_skel_dir(htp_cstr);
+
+      std::string tripped_reason;
+      if (!htp_sentinel.empty() &&
+          linger::hexagon::is_htp_sentinel_tripped(htp_sentinel,
+                                                   &tripped_reason)) {
+        htp_probe.safe_mode_tripped = true;
+        htp_probe.htp_available = false;
+        htp_probe.arch_tag = "none";
+        htp_probe.sentinel_path = htp_sentinel.string();
+        htp_probe.skel_dir = htp_skel_dir.string();
+        htp_probe.diagnostic = "htp_safe_mode_tripped:" + tripped_reason;
+      } else if (htp_sentinel.empty()) {
+        // Fail closed without invoking FastRPC when no sentinel path resolves.
+        htp_probe.htp_available = false;
+        htp_probe.arch_tag = "none";
+        htp_probe.diagnostic = "htp_sentinel_path_unavailable";
+      } else if (htp_skel_dir.empty()) {
+        // Skip FastRPC probing completely when no valid QDSP6 skel dir exists.
+        htp_probe.htp_available = false;
+        htp_probe.arch_tag = "none";
+        htp_probe.sentinel_path = htp_sentinel.string();
+        htp_probe.diagnostic = "htp_skel_dir_empty";
+      } else {
+        // Deduplicated: probe Hexagon HTP at most once per load_model call.
+        htp_probe = linger::hexagon::probe_htp_hardware(bl_cstr, htp_cstr);
+      }
     }
 
     linger::hexagon::HtpPartitionInput part_in{};
-    part_in.arch_version = htp_probe.arch_version ? htp_probe.arch_version : 79u;
+    part_in.arch_version = htp_probe.arch_version ? htp_probe.arch_version : 73u;
     part_in.model_weight_bytes = weight_bytes;
     part_in.context_tokens = effective_ctx;
     part_in.kv_quant = params.kv_cache_quant;
     part_in.engram_cpu_offload = (next_engram != nullptr);
+    part_in.max_sessions_cap = linger::hexagon::kHtpMaxSessions;
 #if defined(__ANDROID__)
     part_in.is_android = true;
 #else
@@ -1008,6 +1035,11 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
 #endif
     const auto htp_partition =
         linger::hexagon::plan_htp_session_partition(part_in);
+    std::string htp_reject_reason;
+    const bool htp_plan_eligible =
+        htp_candidate &&
+        linger::hexagon::can_use_htp_for_model(htp_probe, htp_partition,
+                                               &htp_reject_reason);
 
     bool use_htp = false;
     uint32_t active_htp_sessions = 0;
@@ -1022,15 +1054,6 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
     if (sentinel_blocked && sentinel_pending) {
       write_probe_state(handle->blacklist_path,
                         "BLACKLISTED:" + sentinel_abi + ":" + sentinel_dev);
-    }
-    LingerHardwareProbeResult initial_probe{};
-    initial_probe.struct_size = sizeof(initial_probe);
-    initial_probe.abi_version = kAbi;
-    if (!sentinel_blocked && requested_accelerator != LINGER_ACCELERATOR_CPU) {
-      linger_infer_probe_hardware_ex(
-          handle->blacklist_path.c_str(),
-          effective_htp_dir.empty() ? nullptr : effective_htp_dir.c_str(),
-          &initial_probe);
     }
     if (requested_accelerator == LINGER_ACCELERATOR_CPU || sentinel_blocked) {
       ::setenv("GGML_DISABLE_VULKAN", "1", 1);
@@ -1063,48 +1086,60 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
       handle->model = nullptr;
     }
 
+    // Hold crash-loop sentinel across the ENTIRE Hexagon bring-up critical
+    // section: ggml_backend_load -> llama_model_load_from_file ->
+    // llama_init_from_model (where ggml_hexagon_session::allocate invokes lazy
+    // FASTRPC_RESERVE_NEW_SESSION / remote_session_control / htp_iface_open).
+    linger::hexagon::HtpSentinelGuard htp_bringup_guard;
     std::vector<ggml_backend_dev_t> selected_devices;
-    if ((requested_accelerator == LINGER_ACCELERATOR_NPU_HTP ||
-         requested_accelerator == LINGER_ACCELERATOR_AUTO) &&
-        htp_probe.htp_available && !htp_probe.safe_mode_tripped &&
-        htp_probe.skel_present) {
+    if (htp_plan_eligible &&
+        linger::hexagon::apply_htp_library_search_env(htp_skel_dir)) {
       linger::hexagon::apply_htp_partition_env(htp_partition);
-      const fs::path htp_sentinel = linger::hexagon::resolve_htp_sentinel_path(
-          effective_htp_dir.empty() ? nullptr : effective_htp_dir.c_str(),
-          handle->blacklist_path.empty() ? nullptr
-                                         : handle->blacklist_path.c_str());
-      std::vector<ggml_backend_dev_t> htp_devs;
-      if (try_load_hexagon_backend(
-              effective_htp_dir.empty() ? nullptr : effective_htp_dir.c_str(),
-              htp_sentinel, htp_devs) &&
-          !htp_devs.empty()) {
-        use_htp = true;
-        active_htp_sessions = static_cast<uint32_t>(htp_devs.size());
-        selected_devices = std::move(htp_devs);
-        selected_devices.push_back(nullptr);
+      bool bringup_tripped = false;
+      std::string bringup_diag;
+      htp_bringup_guard = linger::hexagon::HtpSentinelGuard::acquire(
+          htp_sentinel, "htp_bringup", &bringup_tripped, &bringup_diag);
+      if (bringup_tripped) {
+        htp_probe.safe_mode_tripped = true;
+      }
+      if (htp_bringup_guard.armed()) {
+        std::vector<ggml_backend_dev_t> htp_devs;
+        if (try_load_hexagon_backend(
+                effective_htp_dir.empty() ? nullptr : effective_htp_dir.c_str(),
+                htp_bringup_guard, htp_devs) &&
+            !htp_devs.empty()) {
+          const uint64_t actual_per_session =
+              (htp_partition.estimated_total_bytes + htp_devs.size() - 1u) /
+              htp_devs.size();
+          if (actual_per_session <= htp_partition.per_session_va_limit_bytes) {
+            use_htp = true;
+            active_htp_sessions = static_cast<uint32_t>(htp_devs.size());
+            selected_devices = std::move(htp_devs);
+            selected_devices.push_back(nullptr);
+          } else {
+            htp_bringup_guard.release();
+          }
+        } else {
+          htp_bringup_guard.release();
+        }
       }
     }
 
-    LingerHardwareProbeResult probe{};
-    probe.struct_size = sizeof(probe);
-    probe.abi_version = kAbi;
-    linger_infer_probe_hardware_ex(
-        handle->blacklist_path.c_str(),
-        effective_htp_dir.empty() ? nullptr : effective_htp_dir.c_str(),
-        &probe);
     bool use_vulkan = false;
-    if (!use_htp && !sentinel_blocked && !probe.vulkan_blacklisted) {
-      if (requested_accelerator == LINGER_ACCELERATOR_GPU_VULKAN ||
-          requested_accelerator == LINGER_ACCELERATOR_AUTO ||
-          requested_accelerator == LINGER_ACCELERATOR_NPU_HTP) {
-        use_vulkan = probe.vulkan_available != 0;
-        if (use_vulkan) {
-          if (auto *vk_reg = ggml_backend_reg_by_name("Vulkan");
-              vk_reg && ggml_backend_reg_dev_count(vk_reg) > 0) {
-            selected_devices.clear();
-            selected_devices.push_back(ggml_backend_reg_dev_get(vk_reg, 0));
-            selected_devices.push_back(nullptr);
-          }
+    if (!use_htp && !sentinel_blocked &&
+        requested_accelerator != LINGER_ACCELERATOR_CPU) {
+      LingerHardwareProbeResult vk_probe{};
+      vk_probe.struct_size = sizeof(vk_probe);
+      vk_probe.abi_version = kAbi;
+      probe_hardware_internal(handle->blacklist_path.c_str(), nullptr,
+                              /*include_htp_probe=*/false, &vk_probe);
+      if (!vk_probe.vulkan_blacklisted && vk_probe.vulkan_available != 0) {
+        use_vulkan = true;
+        if (auto *vk_reg = ggml_backend_reg_by_name("Vulkan");
+            vk_reg && ggml_backend_reg_dev_count(vk_reg) > 0) {
+          selected_devices.clear();
+          selected_devices.push_back(ggml_backend_reg_dev_get(vk_reg, 0));
+          selected_devices.push_back(nullptr);
         }
       }
     }
@@ -1239,6 +1274,10 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
         }
       }
     }
+
+    // Disarm Hexagon bring-up sentinel ONLY after backend load, model load,
+    // and context/session allocation have all returned cleanly without crashing.
+    htp_bringup_guard.release();
 
     handle->backend =
         use_htp ? "hexagon-htp" : (use_vulkan ? "vulkan" : "kleidiai-cpu");

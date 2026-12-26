@@ -70,7 +70,13 @@ float fp16_to_f32(std::uint16_t h) {
       return sign ? -val : val;
     }
   } else if (exp == 31) {
-    bits = sign | 0x7f800000u | (frac << 13);
+    if (frac == 0) {
+      bits = sign | 0x7f800000u;
+    } else {
+      // Quiet FP16 signaling NaNs (bit 22 = 0x00400000) so all 65,536 fp16
+      // bit patterns match ggml_fp16_to_fp32 bit-for-bit (0x7c01 -> 0x7fc02000).
+      bits = sign | 0x7f800000u | 0x00400000u | (frac << 13);
+    }
   } else {
     bits = sign | ((exp + 112u) << 23) | (frac << 13);
   }

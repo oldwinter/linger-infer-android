@@ -31,10 +31,14 @@ bridge `dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative`.
   - **Dynamic `ADSP_LIBRARY_PATH` / `htp_runtime_dir` Resolution**: Supports
     Android Split APK extraction of `assets/htp/` skels into `cacheDir/htp/`.
   - **Large-Weight & Long-Context HTP Stability**: Multi-HTP session
-    partitioning (`HTP0:0,HTP0:1,...`) under the 3.5 GiB Hexagon PD virtual
-    address ceiling, `Q4_0`/`IQ4_NL` + `Q8_0` KV tuning, `GGML_HEXAGON_DMA64`
-    on `v81+`, adaptive DSP 10-second watchdog prefill chunking, and clean
-    speculative decoding handoff (MTP / Draft / DFlash2 deferred N-gram).
+    partitioning (`HTP0:0,HTP0:1,...`, up to upstream `GGML_HEXAGON_MAX_SESSIONS=16`)
+    enforcing upstream per-session VMEM ceilings (`3000 MiB` on `v73`,
+    `3200 MiB` `HTP_OP_MAX_VMEM_DEFAULT` on `v75–v85`) inside the 3.5 GiB
+    Hexagon PD virtual address ceiling with safe Vulkan/CPU fallback when
+    oversized models exceed PD limits, `Q4_0`/`IQ4_NL` + `Q8_0` KV tuning,
+    `GGML_HEXAGON_DMA64` on `v81+`, adaptive DSP 10-second watchdog prefill
+    chunking, and clean speculative decoding handoff (MTP / Draft / DFlash2
+    deferred N-gram).
   - **Strict 16 KiB ELF Alignment & QDSP6 Separation**: Every ARM64 host-side
     `.so` and binary passes 16 KiB `PT_LOAD` (`p_align >= 0x4000`) and zero
     absolute `DT_NEEDED` verification; QDSP6 skels live strictly under `htp/`.

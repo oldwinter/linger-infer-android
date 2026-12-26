@@ -69,10 +69,16 @@ Every structure starts with `struct_size` and `abi_version`.
    shard or `LENGRAM1` v1), `draft_path`, `speculative_mode`, and
    `htp_runtime_dir`.
    - When Hexagon HTP (`v73`–`v85`) is active, the engine configures
-     `GGML_HEXAGON_LIBHTP_DIR`, `ADSP_LIBRARY_PATH`, `CDSP_LIBRARY_PATH`,
-     multi-HTP session partitioning (`HTP0:0,HTP0:1,...` to stay safely under
-     the 3.5 GiB Hexagon PD virtual address limit), `GGML_HEXAGON_DMA64` on
-     `v81+`, and adaptive DSP 10-second watchdog prefill chunking.
+     `GGML_HEXAGON_LIBHTP_DIR`, prepends `skel_dir` to `ADSP_LIBRARY_PATH` /
+     `CDSP_LIBRARY_PATH` without clobbering existing entries, computes a
+     multi-HTP session partition (`HTP0:0,HTP0:1,...`, up to 16 sessions) and
+     `GGML_HEXAGON_VMEM` (`3000M` on `v73`, `3200M` on `v75+`) staying safely
+     inside the 3.5 GiB Hexagon PD virtual address limit while preserving
+     explicit user overrides, falls back to Vulkan/CPU if weights exceed safe
+     per-session PD limits, holds the crash-loop sentinel across backend load +
+     model load + lazy FastRPC session allocation in context init, sets
+     `GGML_HEXAGON_DMA64` on `v81+`, and enables adaptive DSP 10-second
+     watchdog prefill chunking.
 5. Submit turns through `linger_infer_generate_turn` with callbacks for text,
    thought, and `LingerHudSample` telemetry.
 6. Call `linger_infer_park_expert_memory(_ex)` or `linger_infer_trim_memory` on
