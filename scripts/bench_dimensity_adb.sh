@@ -43,5 +43,5 @@ fi
 "${ADB[@]}" push "$BUILD_DIR/linger-infer-bench" "$REMOTE_DIR/linger-infer-bench" >/dev/null
 "${ADB[@]}" shell chmod 755 "$REMOTE_DIR/linger-infer-bench"
 "${ADB[@]}" push "$MODEL_PATH" "$REMOTE_DIR/model.gguf" >/dev/null
-"${ADB[@]}" shell env "LD_LIBRARY_PATH=$REMOTE_DIR" KMP_AFFINITY=disabled \
-  "$REMOTE_DIR/linger-infer-bench" --model "$REMOTE_DIR/model.gguf" "${BENCH_ARGS[@]}"
+"${ADB[@]}" shell "$(join_command env "LD_LIBRARY_PATH=$REMOTE_DIR" KMP_AFFINITY=disabled \
+  "$REMOTE_DIR/linger-infer-bench" --model "$REMOTE_DIR/model.gguf" "${BENCH_ARGS[@]}")"

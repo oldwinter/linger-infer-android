@@ -1,10 +1,12 @@
 #include "linger_infer_capi.h"
 #include "prompt_utils.h"
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -21,6 +23,21 @@
 namespace {
 void collect_chunk(const char *text, size_t length, void *user) {
   static_cast<std::string *>(user)->append(text, length);
+}
+
+struct BlockingState {
+  std::mutex mutex;
+  std::condition_variable condition;
+  bool entered = false;
+  bool release = false;
+};
+
+void blocking_chunk(const char *, size_t, void *user) {
+  auto *state = static_cast<BlockingState *>(user);
+  std::unique_lock lock(state->mutex);
+  state->entered = true;
+  state->condition.notify_all();
+  state->condition.wait(lock, [&] { return state->release; });
 }
 } // namespace
 
@@ -56,6 +73,7 @@ int main() {
   utf8_filter.feed("\x98\x80");
   utf8_filter.finish();
   REQUIRE(utf8_visible == "中😀");
+  REQUIRE(linger::internal::sanitize_utf8(std::string("\x80\xF5", 2)) == "��");
 
   const auto root =
       std::filesystem::temp_directory_path() / "linger-kv-test-root";
@@ -175,23 +193,34 @@ int main() {
                                      error, sizeof(error)) == 0);
   REQUIRE(linger_infer_trim_memory(handle, 80) == 0);
 
-  std::vector<std::thread> workers;
-  for (int i = 0; i < 8; ++i) {
-    workers.emplace_back([&, sequence = static_cast<uint64_t>(100 + i)] {
-      LingerGenerateRequest concurrent = request;
-      concurrent.request_seq = sequence;
-      LingerInferenceMetrics local_metrics{};
-      local_metrics.struct_size = sizeof(local_metrics);
-      local_metrics.abi_version = LINGER_INFER_ABI_VERSION;
-      char local_error[256]{};
-      linger_infer_generate_turn(handle, &concurrent, callbacks, &local_metrics,
-                                 local_error, sizeof(local_error));
-    });
+  BlockingState blocking;
+  LingerGenerateCallbacks blocking_callbacks = callbacks;
+  blocking_callbacks.on_text_chunk = blocking_chunk;
+  blocking_callbacks.user_data = &blocking;
+  LingerGenerateRequest concurrent = request;
+  concurrent.request_seq = 100;
+  std::thread worker([&] {
+    LingerInferenceMetrics local_metrics{};
+    local_metrics.struct_size = sizeof(local_metrics);
+    local_metrics.abi_version = LINGER_INFER_ABI_VERSION;
+    char local_error[256]{};
+    linger_infer_generate_turn(handle, &concurrent, blocking_callbacks,
+                               &local_metrics, local_error,
+                               sizeof(local_error));
+  });
+  {
+    std::unique_lock lock(blocking.mutex);
+    blocking.condition.wait(lock, [&] { return blocking.entered; });
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  linger_infer_destroy(handle);
-  for (auto &worker : workers)
-    worker.join();
+  std::thread destroyer([&] { linger_infer_destroy(handle); });
+  REQUIRE(linger_infer_cancel(handle, concurrent.request_seq) == 0);
+  {
+    std::lock_guard lock(blocking.mutex);
+    blocking.release = true;
+  }
+  blocking.condition.notify_all();
+  worker.join();
+  destroyer.join();
   std::filesystem::remove_all(root);
   return 0;
 }

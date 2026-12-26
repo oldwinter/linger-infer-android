@@ -257,7 +257,8 @@ void on_hud(const LingerHudSample *sample, void *user) {
         std::to_string(sample->context_capacity_tokens) +
         ",\"rss_mb\":" + std::to_string(sample->rss_mb) +
         ",\"kv_cache_mb\":" + std::to_string(sample->kv_cache_mb) +
-        ",\"active_backend_detail\":\"" + sample->active_backend_detail +
+        ",\"active_backend_detail\":\"" +
+        json_escape(sample->active_backend_detail) +
         "\",\"flash_moe_cache_hit_rate\":" +
         finite_number(sample->flash_moe_cache_hit_rate) + "}";
   }
@@ -316,9 +317,9 @@ Java_dev_oldwinter_lingerx_ondevice_nativebridge_LingerInferNative_probeHardware
     return nullptr;
   }
 
-  const std::string json = "{\"cpu_isa\":\"" + std::string(result.cpu_isa) +
+  const std::string json = "{\"cpu_isa\":\"" + json_escape(result.cpu_isa) +
                            "\",\"vulkan_device\":\"" +
-                           std::string(result.vulkan_device_name) +
+                           json_escape(result.vulkan_device_name) +
                            "\",\"vulkan_available\":" +
                            std::to_string(result.vulkan_available ? 1 : 0) +
                            ",\"vulkan_blacklisted\":" +

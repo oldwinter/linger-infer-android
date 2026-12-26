@@ -185,12 +185,22 @@ private:
     while (!pending_.empty()) {
       const unsigned char first = static_cast<unsigned char>(pending_[0]);
       size_t width = 1;
-      if (first >= 0xC2 && first <= 0xDF)
+      bool valid = first < 0x80;
+      if (first >= 0xC2 && first <= 0xDF) {
         width = 2;
-      else if (first >= 0xE0 && first <= 0xEF)
+        valid = true;
+      } else if (first >= 0xE0 && first <= 0xEF) {
         width = 3;
-      else if (first >= 0xF0 && first <= 0xF4)
+        valid = true;
+      } else if (first >= 0xF0 && first <= 0xF4) {
         width = 4;
+        valid = true;
+      }
+      if (!valid) {
+        emit(replacement);
+        pending_.erase(0, 1);
+        continue;
+      }
       if (width > pending_.size()) {
         if (!end)
           return;
@@ -198,7 +208,6 @@ private:
         pending_.erase(0, 1);
         continue;
       }
-      bool valid = true;
       for (size_t i = 1; i < width; ++i) {
         const unsigned char byte = static_cast<unsigned char>(pending_[i]);
         if ((byte & 0xC0) != 0x80)
@@ -463,6 +472,12 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
   if (sentinel_blocked && sentinel.rfind(pending_prefix, 0) == 0) {
     write_probe_state(handle->blacklist_path,
                       blocked_prefix + sentinel.substr(pending_prefix.size()));
+  }
+  LingerHardwareProbeResult initial_probe{};
+  initial_probe.struct_size = sizeof(initial_probe);
+  initial_probe.abi_version = kAbi;
+  if (!sentinel_blocked && requested_accelerator != LINGER_ACCELERATOR_CPU) {
+    linger_infer_probe_hardware(handle->blacklist_path.c_str(), &initial_probe);
   }
   if (requested_accelerator == LINGER_ACCELERATOR_CPU || sentinel_blocked) {
     ::setenv("GGML_DISABLE_VULKAN", "1", 1);
@@ -888,6 +903,8 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
   }
   const uint64_t prefill_start = static_cast<uint64_t>(llama_time_us());
   if (restored_snapshot) {
+    llama_memory_seq_rm(llama_get_memory(context), 0,
+                        static_cast<llama_pos>(tokens.size() - 1), -1);
     if (decode_one(context, tokens.back(),
                    static_cast<llama_pos>(tokens.size() - 1),
                    handle->destroying, handle->active_request_seq,
@@ -946,7 +963,6 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
       request.max_tokens ? request.max_tokens : 128;
   const uint64_t decode_start = static_cast<uint64_t>(llama_time_us());
   llama_token previous = llama_sampler_sample(sampler, context, -1);
-  llama_sampler_accept(sampler, previous);
   for (uint32_t i = 0; i < generation_limit; ++i) {
     if (handle->destroying || handle->cancelled_request_seq.load() == seq ||
         llama_vocab_is_eog(vocab, previous)) {
@@ -989,7 +1005,6 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
     }
     ++next_position;
     previous = llama_sampler_sample(sampler, context, -1);
-    llama_sampler_accept(sampler, previous);
   }
   utf8.finish();
   filter.finish();
