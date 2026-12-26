@@ -7,119 +7,137 @@ permissions:
 jobs:
   package:
     runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/snapdragon-toolchain/arm64-android:v0.8@sha256:e39e5e9c0957550a92c0de756b7556d81196c7c7f7328ed80de252bfb4878adf
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with: {submodules: recursive, fetch-depth: 0}
-      - name: Restore ccache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ccache
-          key: linger-infer-android-ccache-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', '.gitmodules') }}
-      - name: Verify locked native dependencies
-        run: python3 scripts/check_llama_commit.py && python3 scripts/check_vulkan_headers.py
-      - name: Install NDK and CMake
-        timeout-minutes: 15
+      - name: Verify locked native dependencies and Hexagon toolchain
         run: |
           set -euo pipefail
-          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          host_tag="${HOST_TAG:-linux-x86_64}"
-          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
-          test -x "$sdkmanager"
-          echo "ANDROID_HOME=$sdk" >>"$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$sdk" >>"$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
-          echo "HOST_TAG=$host_tag" >>"$GITHUB_ENV"
-          echo "$sdk/cmdline-tools/latest/bin" >>"$GITHUB_PATH"
-          echo "$sdk/platform-tools" >>"$GITHUB_PATH"
-          missing=()
-          [ -d "$sdk/ndk/27.2.12479018" ] || missing+=("ndk;27.2.12479018")
-          [ -d "$sdk/cmake/3.22.1" ] || missing+=("cmake;3.22.1")
-          [ -d "$sdk/build-tools/35.0.0" ] || missing+=("build-tools;35.0.0")
-          if [ "${#missing[@]}" -gt 0 ]; then
-            yes | "$sdkmanager" --licenses >/dev/null || true
-            "$sdkmanager" "${missing[@]}"
+          git config --global --add safe.directory '*'
+          python3 scripts/check_llama_commit.py
+          python3 scripts/check_vulkan_headers.py
+          python3 third_party/llama.cpp/ggml/src/ggml-hexagon/toolchain.py validate --target android
+          forbidden_ref="mobi""infer"
+          if git grep -i "$forbidden_ref"; then
+            echo "ERROR: forbidden proprietary reference found" >&2
+            exit 1
           fi
-          glslc="$sdk/ndk/27.2.12479018/shader-tools/linux-x86_64/glslc"
-          if [ ! -x "$glslc" ]; then
-            glslc="$(command -v glslc || true)"
-          fi
-          if [ -z "$glslc" ]; then
-            sudo apt-get update
-            sudo apt-get install -y glslc || sudo apt-get install -y shaderc
-            glslc="$(command -v glslc)"
-          fi
-          echo "$(dirname "$glslc")" >>"$GITHUB_PATH"
-          sudo apt-get install -y ccache
-          echo "VULKAN_GLSLC_EXECUTABLE=$glslc" >>"$GITHUB_ENV"
-          vulkan_library="$sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/$host_tag/sysroot/usr/lib/aarch64-linux-android/29/libvulkan.so"
+      - name: Configure arm64-v8a core + Hexagon HTP (v73-v85)
+        run: |
+          set -euo pipefail
+          glslc="$ANDROID_NDK_ROOT/shader-tools/linux-x86_64/glslc"
+          vulkan_library="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/29/libvulkan.so"
+          test -x "$glslc"
           test -f "$vulkan_library"
-          echo "VULKAN_LIBRARY=$vulkan_library" >>"$GITHUB_ENV"
-          "$glslc" --version
-      - run: >-
-          cmake -S . -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release
-          -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29
-          -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
-          -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON
-          -DVulkan_INCLUDE_DIR="$GITHUB_WORKSPACE/third_party/Vulkan-Headers/include"
-          -DVulkan_GLSLC_EXECUTABLE="$VULKAN_GLSLC_EXECUTABLE"
-          -DVulkan_LIBRARY="$VULKAN_LIBRARY"
-          -DCMAKE_MAKE_PROGRAM="$ANDROID_SDK_ROOT/cmake/3.22.1/bin/ninja"
-          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          -DBUILD_TESTING=OFF
-          -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON -DGGML_OPENMP=OFF -DLINGER_ENABLE_LLAMA=ON
-      - run: cmake --build build-android --parallel 2
-      - name: Verify 16 KiB ELF
+          cmake -S . -B build-android -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-29 \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+            -DVulkan_INCLUDE_DIR="$GITHUB_WORKSPACE/third_party/Vulkan-Headers/include" \
+            -DVulkan_GLSLC_EXECUTABLE="$glslc" \
+            -DVulkan_LIBRARY="$vulkan_library" \
+            -DHEXAGON_SDK_ROOT="$HEXAGON_SDK_ROOT" \
+            -DHEXAGON_TOOLS_ROOT="$HEXAGON_TOOLS_ROOT" \
+            -DBUILD_TESTING=OFF \
+            -DGGML_CPU_KLEIDIAI=ON \
+            -DGGML_VULKAN=ON \
+            -DGGML_OPENMP=OFF \
+            -DLINGER_ENABLE_LLAMA=ON \
+            -DLINGER_BUILD_HEXAGON_PLUGIN=ON
+      - name: Build arm64-v8a artifacts
+        run: cmake --build build-android --parallel 2
+      - name: Package and verify 16 KiB ELF + QDSP6 separation
         run: |
           set -euo pipefail
-          llvm_readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$HOST_TAG/bin/llvm-readelf"
-          test -x "$llvm_readelf"
-          mapfile -t libraries < <(find build-android -type f -name '*.so' -print | sort)
-          test "${#libraries[@]}" -gt 0
-          test -f build-android/linger-infer-bench
-          test -f build-android/linger-infer-pack-experts
-          artifacts=("${libraries[@]}" build-android/linger-infer-bench build-android/linger-infer-pack-experts)
-          for so in "${artifacts[@]}"; do
-            echo "===== $so program headers ====="
-            "$llvm_readelf" -lW "$so" | awk '/LOAD/{print}'
-            echo "===== $so dynamic dependencies ====="
-            dynamic="$($llvm_readelf -d "$so")"
-            printf '%s\n' "$dynamic" | grep -E 'NEEDED|SONAME' || true
-            if printf '%s\n' "$dynamic" | grep -Eq 'Shared library: \[[^]]*/|Shared library: \[libomp\.so([.]|])'; then
-              echo "ERROR: forbidden absolute DT_NEEDED path or libomp dependency in $so" >&2
-              exit 1
-            fi
-          done
-          python3 scripts/verify_elf_16k.py build-android
-      - name: Package artifacts
-        run: |
           version="${GITHUB_REF_NAME#v}"
+          llvm_readelf="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          test -x "$llvm_readelf"
+
+          # 1. Core arm64-v8a tarball (KleidiAI/SME2 + Vulkan + IQ4_NL Engram)
+          rm -rf dist dist-hexagon
           mkdir -p dist/lib dist/include
           cp build-android/liblinger_infer.so dist/lib/
           cp build-android/liblinger_infer_jni.so dist/lib/
           cp build-android/linger-infer-bench dist/
           cp build-android/linger-infer-pack-experts dist/
-          cp include/linger_infer_capi.h dist/include/
+          cp include/linger_infer_capi.h include/linger_infer.h dist/include/
+          cp scripts/bench_snapdragon_adb.sh dist/
           cp scripts/bench_dimensity_adb.sh dist/
           cp scripts/adb-bench.sh dist/
-          printf '{"version":"%s","abi":"arm64-v8a","min_android_api":29,"abi_version":2}\n' "$version" > dist/manifest.json
+          printf '{"version":"%s","abi":"arm64-v8a","min_android_api":29,"abi_version":3,"engram_iq4_nl":true}\n' "$version" > dist/manifest.json
+
+          # 2. Optional Hexagon HTP tarball (ARM64 plugin in lib/, QDSP6 skels strictly in htp/)
+          mkdir -p dist-hexagon/lib dist-hexagon/htp
+          cp build-android/libggml-hexagon.so dist-hexagon/lib/
+          for arch in v73 v75 v79 v81 v85; do
+            cp "build-android/htp/libggml-htp-${arch}.so" dist-hexagon/htp/
+          done
+          cat > dist-hexagon/manifest.json <<EOF
+          {
+            "version": "${version}",
+            "abi": "arm64-v8a",
+            "min_android_api": 29,
+            "abi_version": 3,
+            "plugin": "lib/libggml-hexagon.so",
+            "htp_skels_dir": "htp",
+            "supported_htp_arches": ["v73", "v75", "v79", "v81", "v85"],
+            "toolchain_image": "ghcr.io/snapdragon-toolchain/arm64-android:v0.8@sha256:e39e5e9c0957550a92c0de756b7556d81196c7c7f7328ed80de252bfb4878adf",
+            "hexagon_sdk_version": "6.7.0.0",
+            "hexagon_tools_version": "21.0.04"
+          }
+          EOF
+
+          # 3. Fail-closed 16 KiB PT_LOAD + DT_NEEDED check on ALL ARM64 ELFs
+          for art in \
+            dist/lib/liblinger_infer.so \
+            dist/lib/liblinger_infer_jni.so \
+            dist/linger-infer-bench \
+            dist/linger-infer-pack-experts \
+            dist-hexagon/lib/libggml-hexagon.so; do
+            echo "===== $art program headers ====="
+            "$llvm_readelf" -lW "$art" | awk '/LOAD/{print}'
+            echo "===== $art dynamic dependencies ====="
+            dynamic="$($llvm_readelf -d "$art")"
+            printf '%s\n' "$dynamic" | grep -E 'NEEDED|SONAME' || true
+            if printf '%s\n' "$dynamic" | grep -Eq 'Shared library: \[[^]]*/|Shared library: \[libomp\.so([.]|])'; then
+              echo "ERROR: forbidden absolute DT_NEEDED path or libomp dependency in $art" >&2
+              exit 1
+            fi
+          done
+          python3 scripts/verify_elf_16k.py dist
+          python3 scripts/verify_elf_16k.py dist-hexagon/lib --verify-qdsp6-dir dist-hexagon/htp
+
+          # 4. Tarballs, standalone tools, ADB scripts, and SHA256SUMS.txt
           tar -czf "linger-infer-android-${version}-arm64-v8a.tar.gz" -C dist .
+          tar -czf "linger-infer-hexagon-${version}-arm64-v8a.tar.gz" -C dist-hexagon .
           cp build-android/linger-infer-bench "linger-infer-bench-${version}-arm64-v8a"
           cp build-android/linger-infer-pack-experts "linger-infer-pack-experts-${version}-arm64-v8a"
+          cp scripts/bench_snapdragon_adb.sh bench_snapdragon_adb.sh
           cp scripts/bench_dimensity_adb.sh bench_dimensity_adb.sh
           cp scripts/adb-bench.sh adb-bench.sh
           sha256sum \
             "linger-infer-android-${version}-arm64-v8a.tar.gz" \
+            "linger-infer-hexagon-${version}-arm64-v8a.tar.gz" \
             "linger-infer-bench-${version}-arm64-v8a" \
             "linger-infer-pack-experts-${version}-arm64-v8a" \
+            bench_snapdragon_adb.sh \
             bench_dimensity_adb.sh \
             adb-bench.sh > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             linger-infer-android-*-arm64-v8a.tar.gz
+            linger-infer-hexagon-*-arm64-v8a.tar.gz
             linger-infer-bench-*-arm64-v8a
             linger-infer-pack-experts-*-arm64-v8a
+            bench_snapdragon_adb.sh
             bench_dimensity_adb.sh
             adb-bench.sh
             SHA256SUMS.txt

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end CLI, packer, bench JSON schema, and ADB script tests for v0.2.0."""
+"""End-to-end CLI, packer, bench JSON schema, and ADB script tests for v0.3.0."""
 from __future__ import annotations
 
 import json
@@ -17,6 +17,7 @@ BENCH = BUILD_DIR / "linger-infer-bench"
 PACKER = BUILD_DIR / "linger-infer-pack-experts"
 ADB_BENCH = ROOT / "scripts" / "adb-bench.sh"
 DIMENSITY_BENCH = ROOT / "scripts" / "bench_dimensity_adb.sh"
+SNAPDRAGON_BENCH = ROOT / "scripts" / "bench_snapdragon_adb.sh"
 
 
 def write_synthetic_gguf(path: pathlib.Path, bad_layer_name: bool = False) -> None:
@@ -63,12 +64,43 @@ def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
 
 
 def main() -> int:
-    # 1. Bash syntax + help + dry-run checks for both ADB scripts
-    res = run(["bash", "-n", str(ADB_BENCH), str(DIMENSITY_BENCH)])
+    # 1. Bash syntax + help + dry-run checks for all ADB scripts
+    res = run(["bash", "-n", str(ADB_BENCH), str(DIMENSITY_BENCH), str(SNAPDRAGON_BENCH)])
     assert res.returncode == 0, res.stderr
 
     res = run(["bash", str(ADB_BENCH), "--help"])
     assert res.returncode == 0 and "minicpm5-15b" in res.stdout, res.stdout + res.stderr
+
+    res = run(["bash", str(SNAPDRAGON_BENCH), "--help"])
+    assert res.returncode == 0 and "snapdragon-8-elite" in res.stdout and "--compare-backends" in res.stdout, res.stdout + res.stderr
+
+    res = run([
+        "bash", str(SNAPDRAGON_BENCH), "--dry-run",
+        "--preset", "snapdragon-8-elite",
+        "--model", "qwen4_split1.gguf",
+        "--engram-ple", "qwen4_split2.gguf",
+        "--compare-backends",
+        "--test-safe-mode",
+        "--json-out", "sd_report.json",
+    ])
+    assert res.returncode == 0, res.stderr
+    sd_lines = [shlex.split(line) for line in res.stdout.strip().splitlines()]
+    sd_remote_tokens = [
+        shlex.split(tokens[-1])
+        for tokens in sd_lines
+        if len(tokens) >= 3 and tokens[1] == "shell"
+    ]
+    sd_remote_flat = [tok for cmd in sd_remote_tokens for tok in cmd]
+    assert "libggml-hexagon.so" in res.stdout, res.stdout
+    assert any(t.startswith("ADSP_LIBRARY_PATH=/data/local/tmp/linger-infer-htp/htp;/vendor/lib/rfsa/adsp") for t in sd_remote_flat), res.stdout
+    assert "GGML_HEXAGON_LIBHTP_DIR=/data/local/tmp/linger-infer-htp/htp" in sd_remote_flat, res.stdout
+    assert "GGML_HEXAGON_DEVICES=HTP0:0,HTP0:1" in sd_remote_flat, res.stdout
+    assert "--probe-hardware" in sd_remote_flat, res.stdout
+    assert "--reset-htp-safe-mode" in sd_remote_flat, res.stdout
+    assert "--backend" in sd_remote_flat and "htp" in sd_remote_flat and "vulkan" in sd_remote_flat and "cpu" in sd_remote_flat, res.stdout
+    assert "pull /data/local/tmp/linger-infer-htp/bench_htp.json sd_report_htp.json" in res.stdout, res.stdout
+    assert "pull /data/local/tmp/linger-infer-htp/bench_vulkan.json sd_report_vulkan.json" in res.stdout, res.stdout
+    assert "pull /data/local/tmp/linger-infer-htp/bench_cpu.json sd_report_cpu.json" in res.stdout, res.stdout
 
     res = run([
         "bash", str(ADB_BENCH), "--dry-run",
@@ -110,7 +142,7 @@ def main() -> int:
     remote_joined = "\n".join(tokens[-1] for tokens in lines if len(tokens) >= 5 and tokens[3] == "shell")
     assert "adb -s SER123" in res.stdout and "--max-tokens 64" in remote_joined, res.stdout
 
-    # 2. linger-infer-bench --dry-run JSON schema validation (honest dry_run status)
+    # 2. linger-infer-bench --dry-run, --probe-hardware, and --reset-htp-safe-mode CLI checks
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         json_out = root / "dry_report.json"
@@ -130,15 +162,38 @@ def main() -> int:
             "flash_moe_cache_hit_rate", "io_stall_ms", "resident_experts_mb",
             "spec_accept_rate", "park_elapsed_ms", "park_freed_mb",
             "peak_rss_mb", "peak_pss_mb", "lossless_check",
+            "htp_arch_detected", "htp_safe_mode_tripped", "htp_sessions_active",
         ]
         for key in required_keys:
             assert key in report, f"missing key {key} in bench JSON report"
-        assert report["engine_version"] == "0.2.0"
-        assert report["abi_version"] == 2
+        assert report["engine_version"] == "0.3.0"
+        assert report["abi_version"] == 3
         assert report["ram_budget_mb"] == 3072
         assert report["lossless_check"] == "dry_run"
 
-        # 3. linger-infer-pack-experts pack -> verify -> tamper reject + P2-7 overflow reject
+        # Verify persistent HTP safe-mode trip & CLI reset end-to-end
+        htp_dir = root / "htp_state"
+        htp_dir.mkdir()
+        (htp_dir / ".linger_htp_probe.sentinel").write_text("PROBING:777:simulated_crash\n")
+        res = run([str(BENCH), "--probe-hardware", "--htp-runtime-dir", str(htp_dir)])
+        assert res.returncode == 0, res.stderr + res.stdout
+        tripped = json.loads(res.stdout.strip())
+        assert tripped["htp_safe_mode_tripped"] is True
+        assert tripped["htp_available"] is False
+        assert tripped["htp_arch_detected"] == "none"
+
+        res = run([str(BENCH), "--reset-htp-safe-mode", "--htp-runtime-dir", str(htp_dir)])
+        assert res.returncode == 0, res.stderr + res.stdout
+        reset_js = json.loads(res.stdout.strip())
+        assert reset_js["ok"] is True and reset_js["action"] == "reset_htp_safe_mode"
+        assert not (htp_dir / ".linger_htp_probe.sentinel").exists()
+
+        res = run([str(BENCH), "--probe-hardware", "--htp-runtime-dir", str(htp_dir)])
+        assert res.returncode == 0, res.stderr + res.stdout
+        cleared = json.loads(res.stdout.strip())
+        assert cleared["htp_safe_mode_tripped"] is False
+
+        # 3. linger-infer-pack-experts pack -> verify -> tamper reject + overflow reject
         gguf = root / "moe.gguf"
         write_synthetic_gguf(gguf)
         pack_dir = root / "lfme_out"
@@ -157,8 +212,7 @@ def main() -> int:
         res = run([str(PACKER), "--input", str(bad_gguf), "--output", str(root / "bad_out")])
         assert res.returncode == 2 and "PACK FAILED" in res.stderr, res.stderr + res.stdout
 
-        # 4. Live host-mock run of linger-infer-bench (skipped only when llama.cpp
-        #    requires a complete real LLM GGUF with tokenizer/layers).
+        # 4. Live host-mock run of linger-infer-bench
         if not LLAMA_ENABLED:
             live_out = root / "live_report.json"
             res = run([
@@ -173,14 +227,14 @@ def main() -> int:
             ])
             assert res.returncode == 0, res.stderr + res.stdout
             live_report = json.loads(res.stdout.strip())
-            assert live_report["engine_version"] == "0.2.0"
+            assert live_report["engine_version"] == "0.3.0"
+            assert live_report["abi_version"] == 3
             assert live_report["lossless_check"] == "not_checked"
             assert live_report["resident_experts_mb"] > 0
             assert live_report["flash_moe_cache_hit_rate"] > 0.0
             assert live_report["spec_accept_rate"] > 0.0
             assert live_report["park_freed_mb"] > 0
 
-            # With --verify-lossless: compares speculative/Flash-MoE against baseline
             res_ver = run([
                 str(BENCH),
                 "--model", str(gguf),
@@ -202,7 +256,7 @@ def main() -> int:
         res = run([str(PACKER), "--verify", str(pack_dir)])
         assert res.returncode != 0, "packer --verify must reject tampered shard"
 
-    print("CLI, packer, bench JSON schema, and ADB script tests passed")
+    print("CLI, packer, bench JSON schema, and Snapdragon/Dimensity ADB script tests passed")
     return 0
 
 

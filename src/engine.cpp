@@ -1,6 +1,7 @@
 #include "engram/engram_store.h"
 #include "flash_moe/flash_moe_runtime.h"
 #include "flash_moe/gguf_reader.h"
+#include "hexagon/htp_runtime.h"
 #include "linger_infer_capi.h"
 #include "prompt_utils.h"
 #include "speculative/speculative_decoder.h"
@@ -39,6 +40,7 @@ namespace {
 
 constexpr uint32_t kAbiV1 = LINGER_INFER_ABI_VERSION_V1;
 constexpr uint32_t kAbiV2 = LINGER_INFER_ABI_VERSION_V2;
+constexpr uint32_t kAbiV3 = LINGER_INFER_ABI_VERSION_V3;
 constexpr uint32_t kAbi = LINGER_INFER_ABI_VERSION;
 
 void set_error(char *dst, size_t cap, const std::string &message) {
@@ -49,44 +51,54 @@ void set_error(char *dst, size_t cap, const std::string &message) {
 }
 
 bool input_ok_versioned(uint32_t size, uint32_t abi, size_t v1_min,
-                        size_t v2_min) {
+                        size_t v2_min, size_t v3_min) {
   if (abi == kAbiV1)
     return size >= v1_min;
   if (abi == kAbiV2)
     return size >= v2_min;
+  if (abi == kAbiV3)
+    return size >= v3_min;
   return false;
 }
 
 template <typename T>
-T copy_input_versioned(const T *source, size_t v1_prefix_bytes) {
+T copy_input_versioned(const T *source, size_t v1_prefix_bytes,
+                       size_t v2_prefix_bytes) {
   T output{};
   if (!source)
     return output;
-  const size_t cap =
-      source->abi_version == kAbiV1 ? v1_prefix_bytes : sizeof(output);
+  const size_t cap = source->abi_version == kAbiV1
+                         ? v1_prefix_bytes
+                         : (source->abi_version == kAbiV2 ? v2_prefix_bytes
+                                                          : sizeof(output));
   std::memcpy(&output, source, std::min<size_t>(source->struct_size, cap));
   return output;
 }
 
 template <typename T>
-bool output_ok_versioned(const T *output, size_t v1_min, size_t v2_min) {
+bool output_ok_versioned(const T *output, size_t v1_min, size_t v2_min,
+                         size_t v3_min) {
   if (!output)
     return false;
   if (output->abi_version == kAbiV1)
     return output->struct_size >= v1_min;
   if (output->abi_version == kAbiV2)
     return output->struct_size >= v2_min;
+  if (output->abi_version == kAbiV3)
+    return output->struct_size >= v3_min;
   return false;
 }
 
 template <typename T>
 void copy_output_versioned(T *destination, const T &value,
-                           size_t v1_prefix_bytes) {
+                           size_t v1_prefix_bytes, size_t v2_prefix_bytes) {
   if (!destination)
     return;
   const uint32_t caller_abi = destination->abi_version;
   const size_t max_bytes =
-      caller_abi == kAbiV1 ? v1_prefix_bytes : sizeof(value);
+      caller_abi == kAbiV1
+          ? v1_prefix_bytes
+          : (caller_abi == kAbiV2 ? v2_prefix_bytes : sizeof(value));
   const size_t n = std::min<size_t>(destination->struct_size, max_bytes);
   std::memcpy(destination, &value, n);
   destination->struct_size = static_cast<uint32_t>(n);
@@ -208,11 +220,11 @@ std::string probe_state(const char *path) {
   return state;
 }
 
-// Parses both v1 and v2 Vulkan crash sentinel markers (`PENDING:<abi>:<dev>`
-// and `BLACKLISTED:<abi>:<dev>`) so upgrades from v0.1.0 preserve blacklists.
+// Parses v1, v2, and v3 Vulkan crash sentinel markers (`PENDING:<abi>:<dev>`
+// and `BLACKLISTED:<abi>:<dev>`) so upgrades preserve blacklists.
 bool parse_blocked_sentinel(const std::string &state, bool &was_pending,
                             std::string &abi_tag, std::string &device) {
-  for (uint32_t ver : {kAbiV1, kAbiV2}) {
+  for (uint32_t ver : {kAbiV1, kAbiV2, kAbiV3}) {
     const std::string ver_str = std::to_string(ver);
     const std::string p_prefix = "PENDING:" + ver_str + ":";
     const std::string b_prefix = "BLACKLISTED:" + ver_str + ":";
@@ -440,7 +452,69 @@ bool is_gguf_file(const fs::path &path) {
   char magic[4]{};
   return in.read(magic, 4) && std::memcmp(magic, "GGUF", 4) == 0;
 }
+
+ggml_backend_reg_t try_load_hexagon_backend(
+    const char *htp_runtime_dir, const fs::path &sentinel_path,
+    std::vector<ggml_backend_dev_t> &htp_devs_out) {
+  htp_devs_out.clear();
+  auto collect_htp_devs = [&](ggml_backend_reg_t reg) {
+    if (!reg)
+      return false;
+    const size_t n = ggml_backend_reg_dev_count(reg);
+    for (size_t i = 0; i < n; ++i) {
+      ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, i);
+      if (dev)
+        htp_devs_out.push_back(dev);
+    }
+    return !htp_devs_out.empty();
+  };
+
+  ggml_backend_reg_t existing = ggml_backend_reg_by_name("HTP");
+  if (collect_htp_devs(existing)) {
+    return existing;
+  }
+
+  // Arm persistent crash-loop sentinel BEFORE dlopen/init of libggml-hexagon.so
+  // so a SIGSEGV inside vendor FastRPC during plugin registration trips safe
+  // mode on next startup.
+  if (!sentinel_path.empty() &&
+      !linger::hexagon::arm_htp_probe_sentinel(sentinel_path,
+                                               "load_hexagon_plugin")) {
+    return nullptr;
+  }
+  struct SentinelDisarm {
+    fs::path path;
+    ~SentinelDisarm() {
+      if (!path.empty()) {
+        (void)linger::hexagon::clear_htp_probe_sentinel(path);
+      }
+    }
+  } disarm{sentinel_path};
+
+  const auto candidates = linger::hexagon::candidate_hexagon_plugin_paths(
+      htp_runtime_dir, reinterpret_cast<const void *>(&linger_infer_abi_version));
+  for (const auto &cand : candidates) {
+    ggml_backend_reg_t reg = ggml_backend_load(cand.c_str());
+    if (reg && collect_htp_devs(reg)) {
+      return reg;
+    }
+  }
+  return nullptr;
+}
 #endif
+
+uint64_t total_model_weight_bytes(const fs::path &primary_path) {
+  uint64_t total = 0;
+  std::error_code ec;
+  const auto splits = linger::flash_moe::discover_gguf_splits(primary_path);
+  for (const auto &p : splits) {
+    const auto sz = fs::file_size(p, ec);
+    if (!ec) {
+      total += static_cast<uint64_t>(sz);
+    }
+  }
+  return total;
+}
 
 } // namespace
 
@@ -463,8 +537,15 @@ struct LingerEngineHandle {
   bool enable_les_prefetch = true;
   bool enable_io_uring_probe = true;
   std::string model_path, mmproj_path, kv_dir, blacklist_path;
+  std::string htp_runtime_dir;
   std::string engram_ple_path, draft_path, experts_dir;
   std::string backend = "host-mock";
+  std::string htp_arch_detected = "none";
+  bool htp_safe_mode_tripped = false;
+  uint32_t htp_arch_version = 0;
+  uint32_t htp_sessions_active = 0;
+  uint64_t model_weight_bytes = 0;
+  linger::hexagon::HtpPartitionPlan htp_partition{};
 
   // v0.2 subsystems held via shared_ptr so linger_infer_park_expert_memory can
   // reclaim memory concurrently without blocking on generation_mu.
@@ -554,12 +635,22 @@ extern "C" const char *linger_infer_engine_version(void) {
   return LINGER_INFER_ENGINE_VERSION;
 }
 
-extern "C" int linger_infer_probe_hardware(const char *blacklist_path,
-                                           LingerHardwareProbeResult *out) {
+extern "C" int linger_infer_reset_htp_safe_mode(const char *htp_runtime_dir) {
+  try {
+    return linger::hexagon::reset_htp_safe_mode(htp_runtime_dir);
+  } catch (...) {
+    return -99;
+  }
+}
+
+extern "C" int linger_infer_probe_hardware_ex(const char *blacklist_path,
+                                              const char *htp_runtime_dir,
+                                              LingerHardwareProbeResult *out) {
   try {
     if (!out ||
         !output_ok_versioned(out, LINGER_INFER_HARDWARE_PROBE_RESULT_V1_MIN_SIZE,
-                             LINGER_INFER_HARDWARE_PROBE_RESULT_V2_MIN_SIZE))
+                             LINGER_INFER_HARDWARE_PROBE_RESULT_V2_MIN_SIZE,
+                             LINGER_INFER_HARDWARE_PROBE_RESULT_V3_MIN_SIZE))
       return -1;
     const uint32_t caller_abi = out->abi_version;
     LingerHardwareProbeResult result{};
@@ -567,6 +658,8 @@ extern "C" int linger_infer_probe_hardware(const char *blacklist_path,
     result.abi_version = caller_abi;
     std::strncpy(result.active_backend, "kleidiai-cpu",
                  sizeof(result.active_backend) - 1);
+    std::strncpy(result.htp_arch_detected, "none",
+                 sizeof(result.htp_arch_detected) - 1);
     const auto cpuinfo = read_file("/proc/cpuinfo");
     result.has_sme2 = feature_token(cpuinfo, "sme2");
     result.has_i8mm = feature_token(cpuinfo, "i8mm");
@@ -663,12 +756,40 @@ extern "C" int linger_infer_probe_hardware(const char *blacklist_path,
     if (result.vulkan_available && !result.vulkan_blacklisted)
       std::strncpy(result.active_backend, "vulkan",
                    sizeof(result.active_backend) - 1);
+
+    // Dynamic Qualcomm FastRPC Hexagon HTP probe protected by persistent
+    // crash-loop circuit breaker sentinel.
+    const auto htp_probe =
+        linger::hexagon::probe_htp_hardware(blacklist_path, htp_runtime_dir);
+    result.htp_available = htp_probe.htp_available ? 1u : 0u;
+    result.htp_safe_mode_tripped = htp_probe.safe_mode_tripped ? 1u : 0u;
+    result.htp_dma64_supported = htp_probe.dma64_supported ? 1u : 0u;
+    result.htp_multi_session_supported =
+        htp_probe.multi_session_supported ? 1u : 0u;
+    result.htp_vtcm_mb = htp_probe.vtcm_mb;
+    result.htp_hvx_count = htp_probe.hvx_count;
+    std::strncpy(result.htp_arch_detected, htp_probe.arch_tag.c_str(),
+                 sizeof(result.htp_arch_detected) - 1);
+    std::strncpy(result.htp_soc_name, htp_probe.soc_name.c_str(),
+                 sizeof(result.htp_soc_name) - 1);
+    if (htp_probe.htp_available && !htp_probe.safe_mode_tripped &&
+        htp_probe.skel_present) {
+      std::strncpy(result.active_backend, "hexagon-htp",
+                   sizeof(result.active_backend) - 1);
+    }
+
     copy_output_versioned(out, result,
-                          LINGER_INFER_HARDWARE_PROBE_RESULT_V1_MIN_SIZE);
+                          LINGER_INFER_HARDWARE_PROBE_RESULT_V1_MIN_SIZE,
+                          LINGER_INFER_HARDWARE_PROBE_RESULT_V2_MIN_SIZE);
     return 0;
   } catch (...) {
     return -99;
   }
+}
+
+extern "C" int linger_infer_probe_hardware(const char *blacklist_path,
+                                           LingerHardwareProbeResult *out) {
+  return linger_infer_probe_hardware_ex(blacklist_path, nullptr, out);
 }
 
 extern "C" int linger_infer_create(const LingerEngineConfig *input,
@@ -678,12 +799,14 @@ extern "C" int linger_infer_create(const LingerEngineConfig *input,
     if (!out || !input ||
         !input_ok_versioned(input->struct_size, input->abi_version,
                             LINGER_INFER_ENGINE_CONFIG_V1_MIN_SIZE,
-                            LINGER_INFER_ENGINE_CONFIG_V2_MIN_SIZE)) {
+                            LINGER_INFER_ENGINE_CONFIG_V2_MIN_SIZE,
+                            LINGER_INFER_ENGINE_CONFIG_V3_MIN_SIZE)) {
       set_error(error, error_cap, "invalid engine config");
       return -1;
     }
     const auto cfg =
-        copy_input_versioned(input, LINGER_INFER_ENGINE_CONFIG_V1_MIN_SIZE);
+        copy_input_versioned(input, LINGER_INFER_ENGINE_CONFIG_V1_MIN_SIZE,
+                             LINGER_INFER_ENGINE_CONFIG_V2_MIN_SIZE);
     auto handle = std::make_shared<LingerEngineHandle>();
     handle->max_context =
         cfg.max_context_tokens ? cfg.max_context_tokens : 4096;
@@ -696,6 +819,8 @@ extern "C" int linger_infer_create(const LingerEngineConfig *input,
       handle->kv_dir = cfg.kv_cache_dir;
     if (cfg.blacklist_path)
       handle->blacklist_path = cfg.blacklist_path;
+    if (input->abi_version >= kAbiV3 && cfg.htp_runtime_dir)
+      handle->htp_runtime_dir = cfg.htp_runtime_dir;
     if (cfg.accelerator == LINGER_ACCELERATOR_CPU) {
       ::setenv("GGML_DISABLE_VULKAN", "1", 1);
     }
@@ -730,14 +855,16 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
     if (!handle || !input ||
         !input_ok_versioned(input->struct_size, input->abi_version,
                             LINGER_INFER_LOAD_MODEL_PARAMS_V1_MIN_SIZE,
-                            LINGER_INFER_LOAD_MODEL_PARAMS_V2_MIN_SIZE) ||
+                            LINGER_INFER_LOAD_MODEL_PARAMS_V2_MIN_SIZE,
+                            LINGER_INFER_LOAD_MODEL_PARAMS_V3_MIN_SIZE) ||
         !input->primary_path || !*input->primary_path) {
       set_error(error, error_cap, "invalid model parameters");
       return -1;
     }
     if (output &&
         !output_ok_versioned(output, LINGER_INFER_LOAD_MODEL_RESULT_V1_MIN_SIZE,
-                             LINGER_INFER_LOAD_MODEL_RESULT_V2_MIN_SIZE)) {
+                             LINGER_INFER_LOAD_MODEL_RESULT_V2_MIN_SIZE,
+                             LINGER_INFER_LOAD_MODEL_RESULT_V3_MIN_SIZE)) {
       set_error(error, error_cap, "invalid load result");
       return -1;
     }
@@ -749,7 +876,8 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
 
     const uint32_t params_abi = input->abi_version;
     const auto params =
-        copy_input_versioned(input, LINGER_INFER_LOAD_MODEL_PARAMS_V1_MIN_SIZE);
+        copy_input_versioned(input, LINGER_INFER_LOAD_MODEL_PARAMS_V1_MIN_SIZE,
+                             LINGER_INFER_LOAD_MODEL_PARAMS_V2_MIN_SIZE);
     std::error_code ec;
     if (!fs::is_regular_file(params.primary_path, ec)) {
       set_error(error, error_cap, "model file does not exist");
@@ -840,10 +968,51 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
     auto next_mtp_state =
         std::make_shared<linger::speculative::MtpDraftState>();
 
-#if defined(LINGER_WITH_LLAMA)
+    const std::string effective_htp_dir =
+        (params.htp_runtime_dir && *params.htp_runtime_dir)
+            ? std::string(params.htp_runtime_dir)
+            : handle->htp_runtime_dir;
+    const uint32_t effective_ctx =
+        params.max_context_tokens ? params.max_context_tokens
+                                  : handle->max_context;
+    const uint64_t weight_bytes = total_model_weight_bytes(params.primary_path);
     const LingerAccelerator requested_accelerator =
         params.accelerator == LINGER_ACCELERATOR_AUTO ? handle->accelerator
                                                       : params.accelerator;
+
+    const auto htp_skel_dir =
+        linger::hexagon::resolve_htp_skel_dir(effective_htp_dir.c_str());
+    if (!htp_skel_dir.empty()) {
+      linger::hexagon::apply_htp_library_search_env(htp_skel_dir);
+    }
+
+    linger::hexagon::HtpProbeResult htp_probe{};
+    if (requested_accelerator != LINGER_ACCELERATOR_CPU &&
+        requested_accelerator != LINGER_ACCELERATOR_GPU_VULKAN) {
+      htp_probe = linger::hexagon::probe_htp_hardware(
+          handle->blacklist_path.empty() ? nullptr
+                                         : handle->blacklist_path.c_str(),
+          effective_htp_dir.empty() ? nullptr : effective_htp_dir.c_str());
+    }
+
+    linger::hexagon::HtpPartitionInput part_in{};
+    part_in.arch_version = htp_probe.arch_version ? htp_probe.arch_version : 79u;
+    part_in.model_weight_bytes = weight_bytes;
+    part_in.context_tokens = effective_ctx;
+    part_in.kv_quant = params.kv_cache_quant;
+    part_in.engram_cpu_offload = (next_engram != nullptr);
+#if defined(__ANDROID__)
+    part_in.is_android = true;
+#else
+    part_in.is_android = false;
+#endif
+    const auto htp_partition =
+        linger::hexagon::plan_htp_session_partition(part_in);
+
+    bool use_htp = false;
+    uint32_t active_htp_sessions = 0;
+
+#if defined(LINGER_WITH_LLAMA)
     const std::string sentinel = probe_state(handle->blacklist_path.c_str());
     bool sentinel_pending = false;
     std::string sentinel_abi;
@@ -858,8 +1027,10 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
     initial_probe.struct_size = sizeof(initial_probe);
     initial_probe.abi_version = kAbi;
     if (!sentinel_blocked && requested_accelerator != LINGER_ACCELERATOR_CPU) {
-      linger_infer_probe_hardware(handle->blacklist_path.c_str(),
-                                  &initial_probe);
+      linger_infer_probe_hardware_ex(
+          handle->blacklist_path.c_str(),
+          effective_htp_dir.empty() ? nullptr : effective_htp_dir.c_str(),
+          &initial_probe);
     }
     if (requested_accelerator == LINGER_ACCELERATOR_CPU || sentinel_blocked) {
       ::setenv("GGML_DISABLE_VULKAN", "1", 1);
@@ -891,21 +1062,63 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
       llama_model_free(handle->model);
       handle->model = nullptr;
     }
+
+    std::vector<ggml_backend_dev_t> selected_devices;
+    if ((requested_accelerator == LINGER_ACCELERATOR_NPU_HTP ||
+         requested_accelerator == LINGER_ACCELERATOR_AUTO) &&
+        htp_probe.htp_available && !htp_probe.safe_mode_tripped &&
+        htp_probe.skel_present) {
+      linger::hexagon::apply_htp_partition_env(htp_partition);
+      const fs::path htp_sentinel = linger::hexagon::resolve_htp_sentinel_path(
+          effective_htp_dir.empty() ? nullptr : effective_htp_dir.c_str(),
+          handle->blacklist_path.empty() ? nullptr
+                                         : handle->blacklist_path.c_str());
+      std::vector<ggml_backend_dev_t> htp_devs;
+      if (try_load_hexagon_backend(
+              effective_htp_dir.empty() ? nullptr : effective_htp_dir.c_str(),
+              htp_sentinel, htp_devs) &&
+          !htp_devs.empty()) {
+        use_htp = true;
+        active_htp_sessions = static_cast<uint32_t>(htp_devs.size());
+        selected_devices = std::move(htp_devs);
+        selected_devices.push_back(nullptr);
+      }
+    }
+
     LingerHardwareProbeResult probe{};
     probe.struct_size = sizeof(probe);
     probe.abi_version = kAbi;
-    linger_infer_probe_hardware(handle->blacklist_path.c_str(), &probe);
+    linger_infer_probe_hardware_ex(
+        handle->blacklist_path.c_str(),
+        effective_htp_dir.empty() ? nullptr : effective_htp_dir.c_str(),
+        &probe);
     bool use_vulkan = false;
-    if (!sentinel_blocked && !probe.vulkan_blacklisted) {
+    if (!use_htp && !sentinel_blocked && !probe.vulkan_blacklisted) {
       if (requested_accelerator == LINGER_ACCELERATOR_GPU_VULKAN ||
-          requested_accelerator == LINGER_ACCELERATOR_AUTO) {
+          requested_accelerator == LINGER_ACCELERATOR_AUTO ||
+          requested_accelerator == LINGER_ACCELERATOR_NPU_HTP) {
         use_vulkan = probe.vulkan_available != 0;
+        if (use_vulkan) {
+          if (auto *vk_reg = ggml_backend_reg_by_name("Vulkan");
+              vk_reg && ggml_backend_reg_dev_count(vk_reg) > 0) {
+            selected_devices.clear();
+            selected_devices.push_back(ggml_backend_reg_dev_get(vk_reg, 0));
+            selected_devices.push_back(nullptr);
+          }
+        }
       }
     }
     auto model_params = llama_model_default_params();
-    model_params.n_gpu_layers = use_vulkan ? -1 : 0;
+    model_params.n_gpu_layers = (use_htp || use_vulkan) ? -1 : 0;
+    if (!selected_devices.empty()) {
+      model_params.devices = selected_devices.data();
+    }
+    if (use_htp && active_htp_sessions > 1) {
+      model_params.split_mode = LLAMA_SPLIT_MODE_LAYER;
+    }
     model_params.load_mode =
-        params.use_mmap != 0 ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
+        (params.use_mmap != 0 && !use_htp) ? LLAMA_LOAD_MODE_MMAP
+                                           : LLAMA_LOAD_MODE_NONE;
     model_params.lazy_mode =
         (params.engram_ple_path && *params.engram_ple_path)
             ? LLAMA_LAZY_MODE_ON
@@ -930,8 +1143,7 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
     }
 
     auto context_params = llama_context_default_params();
-    context_params.n_ctx = params.max_context_tokens ? params.max_context_tokens
-                                                     : handle->max_context;
+    context_params.n_ctx = effective_ctx;
     context_params.n_batch = std::min<uint32_t>(context_params.n_ctx, 512);
     context_params.n_threads =
         params.cpu_threads ? params.cpu_threads : handle->cpu_threads;
@@ -982,9 +1194,18 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
     // run with chunked KV prefill; DFlash/DFlash2 feature-conditioned diffusion
     // draft models (target_layer_ids_n > 0) are explicitly detected and fall
     // back cleanly to lossless N-gram rather than feeding unconditioned tokens.
+    const auto htp_spec_handoff = linger::hexagon::plan_htp_speculative_handoff(
+        requested_spec, false, htp_partition);
     if (params.draft_path && *params.draft_path) {
       auto draft_mparams = llama_model_default_params();
-      draft_mparams.n_gpu_layers = use_vulkan ? -1 : 0;
+      if (use_htp && htp_spec_handoff.keep_draft_off_htp) {
+        draft_mparams.n_gpu_layers = 0;
+      } else {
+        draft_mparams.n_gpu_layers = (use_htp || use_vulkan) ? -1 : 0;
+        if (!selected_devices.empty()) {
+          draft_mparams.devices = selected_devices.data();
+        }
+      }
       draft_mparams.load_mode = model_params.load_mode;
       handle->draft_model =
           llama_model_load_from_file(params.draft_path, draft_mparams);
@@ -1019,7 +1240,8 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
       }
     }
 
-    handle->backend = use_vulkan ? "vulkan" : "kleidiai-cpu";
+    handle->backend =
+        use_htp ? "hexagon-htp" : (use_vulkan ? "vulkan" : "kleidiai-cpu");
 #else
     spec_caps.has_mtp_heads = gguf_has_mtp_metadata(params.primary_path);
     spec_caps.has_draft_model = (params.draft_path && *params.draft_path);
@@ -1042,7 +1264,20 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
     handle->enable_io_uring_probe = io_uring_probe;
     handle->speculative_mode = requested_spec;
     handle->dflash2_deferred_fallback = spec_caps.dflash2_requires_feature_tap;
-    handle->spec_decoder.configure(requested_spec, spec_caps, 4);
+    handle->htp_runtime_dir = effective_htp_dir;
+    handle->htp_arch_detected = htp_probe.arch_tag;
+    handle->htp_arch_version = htp_probe.arch_version;
+    handle->htp_safe_mode_tripped = htp_probe.safe_mode_tripped;
+    handle->htp_sessions_active = active_htp_sessions;
+    handle->model_weight_bytes = weight_bytes;
+    handle->htp_partition = htp_partition;
+    const size_t spec_max_draft =
+        use_htp ? linger::hexagon::plan_htp_speculative_handoff(
+                      requested_spec, spec_caps.dflash2_requires_feature_tap,
+                      htp_partition)
+                      .max_draft_tokens
+                : 4u;
+    handle->spec_decoder.configure(requested_spec, spec_caps, spec_max_draft);
 
 #if defined(LINGER_WITH_LLAMA)
     // Attach real llama.cpp draft/MTP provider when corresponding context is ready.
@@ -1364,8 +1599,14 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
       result.cpu_threads = handle->cpu_threads;
       std::strncpy(result.backend, handle->backend.c_str(),
                    sizeof(result.backend) - 1);
+      result.htp_safe_mode_tripped = handle->htp_safe_mode_tripped ? 1u : 0u;
+      result.htp_sessions_active =
+          static_cast<uint8_t>(std::min<uint32_t>(handle->htp_sessions_active, 255u));
+      std::strncpy(result.htp_arch_detected, handle->htp_arch_detected.c_str(),
+                   sizeof(result.htp_arch_detected) - 1);
       copy_output_versioned(output, result,
-                            LINGER_INFER_LOAD_MODEL_RESULT_V1_MIN_SIZE);
+                            LINGER_INFER_LOAD_MODEL_RESULT_V1_MIN_SIZE,
+                            LINGER_INFER_LOAD_MODEL_RESULT_V2_MIN_SIZE);
     }
     }
     // Destroy replaced Flash-MoE/Engram runtimes outside state_mu.
@@ -1395,9 +1636,18 @@ static int decode_tokens(
     uint32_t batch_size, const std::atomic<bool> &destroying,
     const std::atomic<uint64_t> &active, const std::atomic<uint64_t> &cancelled,
     linger::speculative::MtpDraftState *mtp_state = nullptr,
-    bool mtp_shared_mem = false) {
-  for (size_t offset = 0; offset < tokens.size(); offset += batch_size) {
-    const size_t count = std::min<size_t>(batch_size, tokens.size() - offset);
+    bool mtp_shared_mem = false,
+    linger::hexagon::HtpWatchdogGuard *htp_watchdog = nullptr) {
+  for (size_t offset = 0; offset < tokens.size();) {
+    const uint32_t active_batch =
+        htp_watchdog
+            ? std::min<uint32_t>(batch_size,
+                                 htp_watchdog->current_chunk_tokens())
+            : batch_size;
+    const size_t count =
+        std::min<size_t>(std::max<uint32_t>(1u, active_batch),
+                         tokens.size() - offset);
+    const auto chunk_t0 = std::chrono::steady_clock::now();
     llama_batch_ext *batch = llama_batch_ext_init(context);
     if (batch == nullptr) {
       return -1;
@@ -1419,6 +1669,13 @@ static int decode_tokens(
         configured ? llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch)
                    : -1;
     llama_batch_ext_free(batch);
+    if (htp_watchdog) {
+      const auto elapsed_ms = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - chunk_t0)
+              .count());
+      htp_watchdog->record_chunk_elapsed_ms(elapsed_ms, count);
+    }
     if (result != 0 || generation_cancelled(destroying, active, cancelled)) {
       return result == 0 ? 2 : result;
     }
@@ -1444,6 +1701,7 @@ static int decode_tokens(
         }
       }
     }
+    offset += count;
   }
   return 0;
 }
@@ -1509,20 +1767,23 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
     if (!handle || !input ||
         !input_ok_versioned(input->struct_size, input->abi_version,
                             LINGER_INFER_GENERATE_REQUEST_V1_MIN_SIZE,
-                            LINGER_INFER_GENERATE_REQUEST_V2_MIN_SIZE)) {
+                            LINGER_INFER_GENERATE_REQUEST_V2_MIN_SIZE,
+                            LINGER_INFER_GENERATE_REQUEST_V3_MIN_SIZE)) {
       set_error(error, error_cap, "invalid generation request");
       return -1;
     }
     if (callbacks.struct_size &&
         !input_ok_versioned(callbacks.struct_size, callbacks.abi_version,
                             LINGER_INFER_CALLBACKS_V1_MIN_SIZE,
-                            LINGER_INFER_CALLBACKS_V2_MIN_SIZE)) {
+                            LINGER_INFER_CALLBACKS_V2_MIN_SIZE,
+                            LINGER_INFER_CALLBACKS_V3_MIN_SIZE)) {
       set_error(error, error_cap, "invalid generation callbacks");
       return -1;
     }
     if (metrics &&
         !output_ok_versioned(metrics, LINGER_INFER_METRICS_V1_MIN_SIZE,
-                             LINGER_INFER_METRICS_V2_MIN_SIZE)) {
+                             LINGER_INFER_METRICS_V2_MIN_SIZE,
+                             LINGER_INFER_METRICS_V3_MIN_SIZE)) {
       set_error(error, error_cap, "invalid inference metrics");
       return -1;
     }
@@ -1533,13 +1794,15 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
     }
 
     const uint32_t cb_abi =
-        callbacks.struct_size ? callbacks.abi_version : kAbiV2;
+        callbacks.struct_size ? callbacks.abi_version : kAbiV3;
     const auto safe_callbacks =
         callbacks.struct_size
-            ? copy_input_versioned(&callbacks, LINGER_INFER_CALLBACKS_V1_MIN_SIZE)
+            ? copy_input_versioned(&callbacks, LINGER_INFER_CALLBACKS_V1_MIN_SIZE,
+                                   LINGER_INFER_CALLBACKS_V2_MIN_SIZE)
             : LingerGenerateCallbacks{};
     const auto request = copy_input_versioned(
-        input, LINGER_INFER_GENERATE_REQUEST_V1_MIN_SIZE);
+        input, LINGER_INFER_GENERATE_REQUEST_V1_MIN_SIZE,
+        LINGER_INFER_GENERATE_REQUEST_V2_MIN_SIZE);
     if (request.image_count && !request.images) {
       set_error(error, error_cap, "image_count is nonzero but images is null");
       return -1;
@@ -1641,10 +1904,20 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
     auto build_backend_detail = [&]() -> std::string {
       std::string detail;
       bool dflash_deferred = false;
+      std::string htp_arch;
+      uint32_t htp_sess = 0;
       {
         std::lock_guard backend_lock(handle->state_mu);
         detail = handle->backend;
         dflash_deferred = handle->dflash2_deferred_fallback;
+        htp_arch = handle->htp_arch_detected;
+        htp_sess = handle->htp_sessions_active;
+      }
+      if (detail == "hexagon-htp" && !htp_arch.empty() && htp_arch != "none") {
+        detail += ":" + htp_arch;
+        if (htp_sess > 1) {
+          detail += "(" + std::to_string(htp_sess) + "xHTP)";
+        }
       }
       if (active_flash_moe && active_flash_moe->is_active()) {
         detail += "+" + active_flash_moe->backend_detail();
@@ -1904,12 +2177,26 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
       }
       next_position = static_cast<llama_pos>(tokens.size());
     } else if (!media_evaluated) {
+      std::unique_ptr<linger::hexagon::HtpWatchdogGuard> htp_watchdog;
+      {
+        std::lock_guard lock(handle->state_mu);
+        if (handle->backend == "hexagon-htp") {
+          linger::hexagon::HtpWatchdogConfig wcfg{};
+          wcfg.arch_version = handle->htp_arch_version ? handle->htp_arch_version
+                                                       : 79u;
+          wcfg.model_weight_bytes = handle->model_weight_bytes;
+          wcfg.context_tokens = context_capacity;
+          wcfg.max_batch_tokens = std::min<uint32_t>(512u, context_capacity);
+          htp_watchdog =
+              std::make_unique<linger::hexagon::HtpWatchdogGuard>(wcfg);
+        }
+      }
       if (decode_tokens(context, tokens,
                         std::min<uint32_t>(512, context_capacity),
                         handle->destroying, handle->active_request_seq,
                         handle->cancelled_request_seq,
                         mtp_turn_enabled ? active_mtp_state.get() : nullptr,
-                        mtp_shared_mem) != 0) {
+                        mtp_shared_mem, htp_watchdog.get()) != 0) {
         finish_turn();
         set_error(error, error_cap, "llama_decode prefill failed or cancelled");
         return -5;
@@ -2253,7 +2540,8 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
           handle->last_park_elapsed_ms.load(std::memory_order_relaxed);
       result.last_park_freed_mb =
           handle->last_park_freed_mb.load(std::memory_order_relaxed);
-      copy_output_versioned(metrics, result, LINGER_INFER_METRICS_V1_MIN_SIZE);
+      copy_output_versioned(metrics, result, LINGER_INFER_METRICS_V1_MIN_SIZE,
+                            LINGER_INFER_METRICS_V2_MIN_SIZE);
     }
 
     emit_hud(LINGER_HUD_COMPLETE, ttft_ms, prefill_tps, decode_tps,
@@ -2324,7 +2612,7 @@ extern "C" int linger_infer_park_expert_memory_ex(
       return -1;
     }
     if (out &&
-        (out->abi_version != kAbiV2 ||
+        ((out->abi_version != kAbiV2 && out->abi_version != kAbiV3) ||
          out->struct_size < LINGER_INFER_PARK_MEMORY_RESULT_V2_MIN_SIZE)) {
       set_error(err_buf, err_cap, "invalid park memory result struct");
       return -1;
@@ -2367,13 +2655,14 @@ extern "C" int linger_infer_park_expert_memory_ex(
     if (out) {
       LingerParkMemoryResult res{};
       res.struct_size = sizeof(res);
-      res.abi_version = kAbiV2;
+      res.abi_version = out->abi_version;
       res.freed_mb = total_freed_mb;
       res.remaining_resident_mb = stats.remaining_resident_mb;
       res.elapsed_ms = elapsed_ms;
       res.evicted_slabs = stats.evicted_slabs;
       res.deferred_pinned_slabs = stats.deferred_pinned_slabs;
       copy_output_versioned(out, res,
+                            LINGER_INFER_PARK_MEMORY_RESULT_V2_MIN_SIZE,
                             LINGER_INFER_PARK_MEMORY_RESULT_V2_MIN_SIZE);
     }
     return 0;
@@ -2460,6 +2749,8 @@ extern "C" void linger_infer_unload(LingerEngineHandle *handle) {
       handle->loaded = false;
       handle->vision_loaded = false;
       handle->dflash2_deferred_fallback = false;
+      handle->htp_sessions_active = 0;
+      handle->model_weight_bytes = 0;
       handle->spec_decoder.reset();
       handle->mtp_state.reset();
       old_flash_moe = std::move(handle->flash_moe);
