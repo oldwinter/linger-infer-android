@@ -72,6 +72,10 @@ plan_chunked_kv_sync(const std::vector<std::int32_t> &cached_kv,
 void MtpDraftState::reset(std::size_t embd_dim) {
   accepted_hidden.clear();
   mtp_kv_tokens.clear();
+  draft_kv_start = kNoDraftTail;
+  target_tokens.clear();
+  target_hidden_valid.clear();
+  target_hiddens.clear();
   n_embd_nextn = embd_dim;
   has_valid_hidden = false;
 }
@@ -86,10 +90,87 @@ void MtpDraftState::capture_hidden(const float *hidden_row, std::size_t dim) {
   has_valid_hidden = true;
 }
 
+void MtpDraftState::record_target_hidden(std::size_t pos, std::int32_t token,
+                                         const float *hidden_row,
+                                         std::size_t dim) {
+  if (!hidden_row || dim == 0)
+    return;
+  if (n_embd_nextn == 0) {
+    n_embd_nextn = dim;
+  } else if (n_embd_nextn != dim) {
+    return;
+  }
+  if (pos >= target_tokens.size()) {
+    const std::size_t new_n = pos + 1;
+    target_tokens.resize(new_n, 0);
+    target_hidden_valid.resize(new_n, 0);
+    target_hiddens.resize(new_n * n_embd_nextn, 0.0f);
+  }
+  target_tokens[pos] = token;
+  target_hidden_valid[pos] = 1;
+  std::copy(hidden_row, hidden_row + dim,
+            target_hiddens.begin() +
+                static_cast<std::ptrdiff_t>(pos * n_embd_nextn));
+  capture_hidden(hidden_row, dim);
+}
+
+const float *
+MtpDraftState::hidden_for_mtp_pos(std::size_t mtp_pos) const noexcept {
+  if (mtp_pos == 0 || n_embd_nextn == 0)
+    return nullptr;
+  const std::size_t src_pos = mtp_pos - 1;
+  if (src_pos >= target_hidden_valid.size() || !target_hidden_valid[src_pos])
+    return nullptr;
+  const std::size_t offset = src_pos * n_embd_nextn;
+  if (offset + n_embd_nextn > target_hiddens.size())
+    return nullptr;
+  return target_hiddens.data() + offset;
+}
+
+void MtpDraftState::truncate_kv_to(std::size_t new_len) {
+  if (new_len < mtp_kv_tokens.size()) {
+    mtp_kv_tokens.resize(new_len);
+  }
+  if (draft_kv_start >= mtp_kv_tokens.size()) {
+    draft_kv_start = kNoDraftTail;
+  }
+}
+
+void MtpDraftState::record_synced_kv_tokens(const std::int32_t *tokens,
+                                            std::size_t count) {
+  if (!tokens || count == 0)
+    return;
+  mtp_kv_tokens.insert(mtp_kv_tokens.end(), tokens, tokens + count);
+  draft_kv_start = kNoDraftTail;
+}
+
+void MtpDraftState::record_draft_kv_token(std::int32_t token) {
+  if (draft_kv_start == kNoDraftTail) {
+    draft_kv_start = mtp_kv_tokens.size();
+  }
+  mtp_kv_tokens.push_back(token);
+}
+
 DraftKvSyncPlan
 MtpDraftState::plan_kv_sync(const std::vector<std::int32_t> &history,
                             std::size_t max_batch_tokens) const {
-  return plan_chunked_kv_sync(mtp_kv_tokens, history, max_batch_tokens);
+  const std::size_t verified_len =
+      std::min<std::size_t>(mtp_kv_tokens.size(), draft_kv_start);
+  const std::size_t batch_cap = std::max<std::size_t>(1, max_batch_tokens);
+  std::size_t common = 0;
+  while (common < verified_len && common < history.size() &&
+         mtp_kv_tokens[common] == history[common]) {
+    ++common;
+  }
+  DraftKvSyncPlan plan{};
+  plan.common_prefix = common;
+  plan.needs_rollback = (common < mtp_kv_tokens.size());
+  for (std::size_t pos = common; pos < history.size(); pos += batch_cap) {
+    const std::size_t count =
+        std::min<std::size_t>(batch_cap, history.size() - pos);
+    plan.chunks.push_back(KvSyncChunk{pos, count});
+  }
+  return plan;
 }
 
 const char *speculative_mode_name(LingerSpeculativeMode mode) {

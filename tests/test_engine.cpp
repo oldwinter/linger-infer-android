@@ -574,24 +574,37 @@ void test_abi_v1_v2_and_handle_lifetime(const fs::path &root) {
     blocking.condition.wait(lock, [&] { return blocking.entered; });
   }
   std::thread destroyer([&] { linger_infer_destroy(handle); });
-  // P2-3: While generation is active and destroy is waiting on active_calls == 0,
-  // hammer park_expert_memory_ex, trim_memory, set_vision_resolution, and
-  // load_model concurrently; every call either completes safely or fails fast
-  // with destroying error (-2/-3) without UAF!
-  std::thread concurrent_ops([&] {
-    for (int i = 0; i < 30; ++i) {
-      LingerParkMemoryResult pr{};
-      pr.struct_size = LINGER_INFER_PARK_MEMORY_RESULT_MIN_SIZE;
-      pr.abi_version = LINGER_INFER_ABI_VERSION;
-      char perr[128]{};
-      linger_infer_park_expert_memory_ex(handle, 32, &pr, perr, sizeof(perr));
-      linger_infer_trim_memory(handle, 15);
-      linger_infer_set_vision_resolution(handle, 512);
-      linger_infer_load_model(handle, &canon_v2, nullptr, perr, sizeof(perr));
-    }
-  });
-  concurrent_ops.join();
-  REQUIRE(linger_infer_cancel(handle, req_v2.request_seq) == 0);
+  // Wait deterministically until destroyer has entered teardown (destroying ==
+  // true) while worker still holds HandleCallGuard so handle remains alive.
+  while (linger_infer_set_vision_resolution(handle, 512) == 0) {
+    std::this_thread::yield();
+  }
+  // P2-1 & P2-3: While generation is active and destroy is waiting on
+  // active_calls == 0, hammer park_expert_memory_ex, trim_memory,
+  // set_vision_resolution, cancel, and load_model concurrently across threads;
+  // every call fails fast with destroying (-2/-3) without deadlock or UAF!
+  std::vector<std::thread> concurrent_ops;
+  for (int t = 0; t < 3; ++t) {
+    concurrent_ops.emplace_back([&] {
+      for (int i = 0; i < 30; ++i) {
+        LingerParkMemoryResult pr{};
+        pr.struct_size = LINGER_INFER_PARK_MEMORY_RESULT_MIN_SIZE;
+        pr.abi_version = LINGER_INFER_ABI_VERSION;
+        char perr[128]{};
+        REQUIRE(linger_infer_park_expert_memory_ex(handle, 32, &pr, perr,
+                                                   sizeof(perr)) == -2);
+        REQUIRE(linger_infer_trim_memory(handle, 15) == -2);
+        REQUIRE(linger_infer_set_vision_resolution(handle, 512) == -2);
+        REQUIRE(linger_infer_cancel(handle, req_v2.request_seq) == -2);
+        REQUIRE(linger_infer_load_model(handle, &canon_v2, nullptr, perr,
+                                        sizeof(perr)) == -3);
+      }
+    });
+  }
+  for (auto &t : concurrent_ops)
+    t.join();
+  const int cancel_rc = linger_infer_cancel(handle, req_v2.request_seq);
+  REQUIRE(cancel_rc == 0 || cancel_rc == -2);
   {
     std::lock_guard lock(blocking.mutex);
     blocking.release = true;
@@ -599,6 +612,69 @@ void test_abi_v1_v2_and_handle_lifetime(const fs::path &root) {
   blocking.condition.notify_all();
   worker.join();
   destroyer.join();
+
+  // P1-3 + P2-1 regression: load_model already waiting on generation_mu when
+  // destroy begins + concurrent cancel threads. Main releases blocking.release
+  // BEFORE joining load_thread/worker2/destroyer2 -> zero deadlock, zero UAF!
+  for (int iter = 0; iter < 5; ++iter) {
+    LingerEngineHandle *h2 = nullptr;
+    REQUIRE(linger_infer_create(&cfg_v1, &h2, error, sizeof(error)) == 0 && h2);
+    REQUIRE(linger_infer_load_model(h2, &canon_v2, nullptr, error,
+                                    sizeof(error)) == 0);
+    BlockingState blocking2;
+    LingerGenerateCallbacks bcb2{};
+    bcb2.struct_size = LINGER_INFER_CALLBACKS_MIN_SIZE;
+    bcb2.abi_version = LINGER_INFER_ABI_VERSION;
+    bcb2.on_text_chunk = blocking_chunk;
+    bcb2.user_data = &blocking2;
+    LingerGenerateRequest breq = req_v2;
+    breq.request_seq = static_cast<uint64_t>(200 + iter);
+    std::thread worker2([&] {
+      LingerInferenceMetrics lm{};
+      lm.struct_size = LINGER_INFER_METRICS_MIN_SIZE;
+      lm.abi_version = LINGER_INFER_ABI_VERSION;
+      char le[256]{};
+      linger_infer_generate_turn(h2, &breq, bcb2, &lm, le, sizeof(le));
+    });
+    {
+      std::unique_lock lock(blocking2.mutex);
+      blocking2.condition.wait(lock, [&] { return blocking2.entered; });
+    }
+    REQUIRE(linger_infer_cancel(h2, breq.request_seq) == 0);
+    std::atomic<bool> load_started{false};
+    std::atomic<int> load_rc{0};
+    std::thread load_thread([&] {
+      load_started.store(true, std::memory_order_release);
+      char lerr[128]{};
+      load_rc.store(
+          linger_infer_load_model(h2, &canon_v2, nullptr, lerr, sizeof(lerr)),
+          std::memory_order_release);
+    });
+    while (!load_started.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::thread destroyer2([&] { linger_infer_destroy(h2); });
+    while (linger_infer_set_vision_resolution(h2, 512) == 0) {
+      std::this_thread::yield();
+    }
+    std::thread cancel_hammer([&] {
+      for (int c = 0; c < 20; ++c) {
+        const int rc = linger_infer_cancel(h2, breq.request_seq);
+        REQUIRE(rc == 0 || rc == -2);
+      }
+    });
+    cancel_hammer.join();
+    {
+      std::lock_guard lock(blocking2.mutex);
+      blocking2.release = true;
+    }
+    blocking2.condition.notify_all();
+    worker2.join();
+    load_thread.join();
+    destroyer2.join();
+    REQUIRE(load_rc.load(std::memory_order_acquire) == -3);
+  }
 #endif
 }
 
@@ -1042,6 +1118,19 @@ void test_les_strict_lossless_and_p13_async_teardown(const fs::path &root) {
   REQUIRE(m_partial.resident_hits == 2);
   REQUIRE(std::fabs(m_partial.cache_hit_rate - 0.5f) < 1e-6f);
 
+  // P1-1 regression test: prefetch_layer immediately followed by park_memory(0)
+  // across 20 iterations MUST synchronously cancel/drain all in-flight LES
+  // prefetches and reclaim 100% of slabs with zero deferred_pinned_slabs!
+  for (int iter = 0; iter < 20; ++iter) {
+    rt.scheduler()->prefetch_layer(0, {0, 1, 2, 3});
+    const auto pstat = rt.park_memory(0);
+    REQUIRE(pstat.remaining_resident_bytes == 0);
+    REQUIRE(pstat.remaining_resident_mb == 0);
+    REQUIRE(rt.cache()->resident_slab_count() == 0);
+    REQUIRE(rt.cache()->resident_bytes() == 0);
+    REQUIRE(pstat.deferred_pinned_slabs == 0);
+  }
+
   // P1-3 regression test: enqueue async LES prefetches and immediately destroy
   // FlashMoeRuntime across 30 rapid cycles under ASAN+UBSAN (0 UAF/crash/leak).
   for (int cycle = 0; cycle < 30; ++cycle) {
@@ -1352,8 +1441,38 @@ void test_engram_ple_and_p11_p12_p34_overflows(const fs::path &root) {
 
     linger::flash_moe::GgufFileInfo info{};
     REQUIRE(!linger::flash_moe::parse_gguf_file(crafted_gguf, info, err));
+    REQUIRE(err.find("invalid tensor dimensions or byte-size overflow") !=
+            std::string::npos);
+    REQUIRE(err.find("unsupported ggml_type") == std::string::npos);
     linger::engram::EngramOffloadStore store;
     REQUIRE(!store.open(crafted_gguf, 16384, true, err));
+  }
+
+  // 3b. P3-1 regression test: genuinely unsupported ggml_type still reports
+  //     "unsupported ggml_type=..." accurately.
+  {
+    const fs::path bad_type_gguf = root / "p31_unsupported_ggml_type.gguf";
+    std::vector<uint8_t> buf;
+    buf.insert(buf.end(), {'G', 'G', 'U', 'F'});
+    append_le32(buf, 3);
+    append_le64(buf, 1);
+    append_le64(buf, 0);
+    append_gguf_str(buf, "bad.weight");
+    append_le32(buf, 2);
+    append_le64(buf, 32);
+    append_le64(buf, 1);
+    append_le32(buf, 999); // unsupported ggml_type
+    append_le64(buf, 0);
+    while (buf.size() < 112)
+      buf.push_back(0);
+    std::ofstream f(bad_type_gguf, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char *>(buf.data()),
+            static_cast<std::streamsize>(buf.size()));
+    f.close();
+
+    linger::flash_moe::GgufFileInfo info{};
+    REQUIRE(!linger::flash_moe::parse_gguf_file(bad_type_gguf, info, err));
+    REQUIRE(err.find("unsupported ggml_type=999") != std::string::npos);
   }
 
   // 4. P3-4 regression test: unsupported ggml_type (e.g. Q4_K=12 or I8=24)
@@ -1469,31 +1588,94 @@ void test_speculative_p16_p17_p21_and_lossless(const fs::path &root) {
     REQUIRE(rb_plan.chunks[0].start_pos == 1501 && rb_plan.chunks[0].count == 1);
   }
 
-  // 4. P1-6 regression test: MtpDraftState accepted hidden row selection & KV
-  //    rollback across full accept, partial reject, and zero accept!
+  // 4. P1-6 & R3 P1-2 regression test: MtpDraftState non-negative dense row
+  //    indices, real per-token target hidden-state pairing across prefix +
+  //    partial reject + full accept, and draft-loop mtp_kv_tokens rollback!
   {
     MtpDraftState mtp;
     mtp.reset(4);
+    // Explicit non-negative dense row indices (never -1 for non-empty batches)
+    REQUIRE(MtpDraftState::last_batch_row_index(1) == 0);
+    REQUIRE(MtpDraftState::last_batch_row_index(512) == 511);
+    REQUIRE(MtpDraftState::last_batch_row_index(0) == -1);
     // Verify batch [previous, d0, d1, d2] -> rows 0, 1, 2, 3
     REQUIRE(MtpDraftState::accepted_verify_batch_index(0) == 0); // zero accept
     REQUIRE(MtpDraftState::accepted_verify_batch_index(1) == 1); // partial accept
     REQUIRE(MtpDraftState::accepted_verify_batch_index(3) == 3); // full accept
 
-    const float row_rejected[4] = {-9.0f, -9.0f, -9.0f, -9.0f};
-    const float row_accepted[4] = {1.25f, 2.5f, 3.75f, 5.0f};
-    const std::vector<const float *> batch_rows = {row_rejected, row_accepted,
-                                                   row_rejected, row_rejected};
-    const int32_t idx = MtpDraftState::accepted_verify_batch_index(1);
-    mtp.capture_hidden(batch_rows[static_cast<size_t>(idx)], 4);
+    // Record real non-zero target hidden rows during prefix [10, 20, 30]
+    const float h0[4] = {1.0f, 1.1f, 1.2f, 1.3f};
+    const float h1[4] = {2.0f, 2.1f, 2.2f, 2.3f};
+    const float h2[4] = {3.0f, 3.1f, 3.2f, 3.3f};
+    mtp.record_target_hidden(0, 10, h0, 4);
+    mtp.record_target_hidden(1, 20, h1, 4);
+    mtp.record_target_hidden(2, 30, h2, 4);
     REQUIRE(mtp.has_valid_hidden);
-    REQUIRE(mtp.accepted_hidden[0] == 1.25f && mtp.accepted_hidden[3] == 5.0f);
+    REQUIRE(mtp.accepted_hidden[0] == 3.0f && mtp.accepted_hidden[3] == 3.3f);
+    // MTP pairs (h_{p-1}, token_p) at pos p; pos 0 uses zero fallback (nullptr)
+    REQUIRE(mtp.hidden_for_mtp_pos(0) == nullptr);
+    REQUIRE(mtp.hidden_for_mtp_pos(1) != nullptr &&
+            mtp.hidden_for_mtp_pos(1)[0] == 1.0f);
+    REQUIRE(mtp.hidden_for_mtp_pos(2) != nullptr &&
+            mtp.hidden_for_mtp_pos(2)[0] == 2.0f);
+    REQUIRE(mtp.hidden_for_mtp_pos(3) != nullptr &&
+            mtp.hidden_for_mtp_pos(3)[0] == 3.0f);
 
-    mtp.mtp_kv_tokens = {10, 20, 30, 40, 50};
-    const auto sync = mtp.plan_kv_sync({10, 20, 30, 99}, 2);
-    REQUIRE(sync.needs_rollback);
-    REQUIRE(sync.common_prefix == 3);
-    REQUIRE(sync.chunks.size() == 1 && sync.chunks[0].start_pos == 3 &&
-            sync.chunks[0].count == 1);
+    // Sync prefix [10, 20, 30] into mtp_ctx KV
+    const std::vector<int32_t> prefix0 = {10, 20, 30};
+    const auto sync0 = mtp.plan_kv_sync(prefix0, 2);
+    REQUIRE(!sync0.needs_rollback);
+    REQUIRE(sync0.common_prefix == 0);
+    REQUIRE(sync0.chunks.size() == 2);
+    mtp.record_synced_kv_tokens(prefix0.data(), prefix0.size());
+    REQUIRE(mtp.mtp_kv_tokens == prefix0);
+
+    // Draft loop decodes [40, 50, 60] at pos 3, 4, 5 into mtp_ctx KV
+    mtp.record_draft_kv_token(40);
+    mtp.record_draft_kv_token(50);
+    mtp.record_draft_kv_token(60);
+    REQUIRE(mtp.mtp_kv_tokens.size() == 6);
+
+    // Case A: Partial reject (token 40 + draft 50 accepted, draft 60 rejected)
+    // Target records real h3 (for 40) and h4 (for 50)
+    const float h3[4] = {4.0f, 4.1f, 4.2f, 4.3f};
+    const float h4[4] = {5.0f, 5.1f, 5.2f, 5.3f};
+    mtp.record_target_hidden(3, 40, h3, 4);
+    mtp.record_target_hidden(4, 50, h4, 4);
+    const std::vector<int32_t> prefix_partial = {10, 20, 30, 40, 50};
+    const auto sync_partial = mtp.plan_kv_sync(prefix_partial, 4);
+    // MUST roll back draft-loop cells starting at pos 3 before re-prefill!
+    REQUIRE(sync_partial.needs_rollback);
+    REQUIRE(sync_partial.common_prefix == 3);
+    REQUIRE(sync_partial.chunks.size() == 1);
+    REQUIRE(sync_partial.chunks[0].start_pos == 3 &&
+            sync_partial.chunks[0].count == 2);
+    // Re-prefill pairs pos 3 with real h2 and pos 4 with real h3 (not zeros!)
+    REQUIRE(mtp.hidden_for_mtp_pos(3)[0] == 3.0f);
+    REQUIRE(mtp.hidden_for_mtp_pos(4)[0] == 4.0f);
+    mtp.truncate_kv_to(sync_partial.common_prefix);
+    mtp.record_synced_kv_tokens(prefix_partial.data() + 3, 2);
+    REQUIRE(mtp.mtp_kv_tokens == prefix_partial);
+
+    // Case B: Full accept of subsequent draft loop [70, 80] at pos 5, 6
+    mtp.record_draft_kv_token(70);
+    mtp.record_draft_kv_token(80);
+    const float h5[4] = {6.0f, 6.1f, 6.2f, 6.3f};
+    const float h6[4] = {7.0f, 7.1f, 7.2f, 7.3f};
+    mtp.record_target_hidden(5, 70, h5, 4);
+    mtp.record_target_hidden(6, 80, h6, 4);
+    const std::vector<int32_t> prefix_full = {10, 20, 30, 40, 50, 70, 80};
+    const auto sync_full = mtp.plan_kv_sync(prefix_full, 8);
+    // Even on full accept, draft-loop KV cells at pos 5..6 MUST be rolled back
+    // and re-prefilled with real target h4/h5 so zero duplicate KV cells form!
+    REQUIRE(sync_full.needs_rollback);
+    REQUIRE(sync_full.common_prefix == 5);
+    REQUIRE(sync_full.chunks.size() == 1);
+    REQUIRE(sync_full.chunks[0].start_pos == 5 &&
+            sync_full.chunks[0].count == 2);
+    REQUIRE(mtp.hidden_for_mtp_pos(5)[0] == 5.0f);
+    REQUIRE(mtp.hidden_for_mtp_pos(6)[0] == 6.0f);
+    REQUIRE(mtp.accepted_hidden[0] == 7.0f);
   }
 
   // 5. Strict lossless parity across N-gram, MTP, DFlash2, and adversarial draft

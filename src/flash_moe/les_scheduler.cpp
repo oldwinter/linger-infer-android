@@ -93,7 +93,7 @@ std::size_t LookaheadExpertScheduler::prefetch_layer(
             raw_slab->mark_ready();
           } else {
             raw_slab->mark_failed();
-            raw_slab->park_deferred.store(true, std::memory_order_release);
+            raw_slab->park_deferred.store(true, std::memory_order_seq_cst);
           }
           held_pin->reset();
         });
@@ -101,6 +101,10 @@ std::size_t LookaheadExpertScheduler::prefetch_layer(
     ++enqueued;
   }
   return enqueued;
+}
+
+void LookaheadExpertScheduler::cancel_and_drain_prefetches() {
+  io_.cancel_and_drain_prefetches();
 }
 
 void LookaheadExpertScheduler::record_transition(
@@ -165,6 +169,7 @@ bool LookaheadExpertScheduler::execute_layer_lossless(
     std::uint32_t expert_id = 0;
     PinGuard pin;
     bool is_hit = false;
+    bool coalesced_in_flight = false;
   };
 
   std::vector<SlotTask> hits;
@@ -197,11 +202,13 @@ bool LookaheadExpertScheduler::execute_layer_lossless(
     total_routed_.fetch_add(1, std::memory_order_relaxed);
     if (acq.cache_hit) {
       resident_hits_.fetch_add(1, std::memory_order_relaxed);
-      hits.push_back(SlotTask{idx, expert_id, std::move(acq.pin), true});
+      hits.push_back(SlotTask{idx, expert_id, std::move(acq.pin), true, false});
     } else {
+      bool coalesced = false;
       if (acq.in_flight) {
         // Coalesce onto in-flight LES prefetch without issuing duplicate I/O!
         prefetch_coalesced_.fetch_add(1, std::memory_order_relaxed);
+        coalesced = true;
       } else if (acq.needs_load) {
         demand_misses_.fetch_add(1, std::memory_order_relaxed);
         auto io_pin = std::make_shared<PinGuard>(acq.pin.clone());
@@ -216,12 +223,13 @@ bool LookaheadExpertScheduler::execute_layer_lossless(
                 raw_slab->mark_ready();
               } else {
                 raw_slab->mark_failed();
-                raw_slab->park_deferred.store(true, std::memory_order_release);
+                raw_slab->park_deferred.store(true, std::memory_order_seq_cst);
               }
               io_pin->reset();
             });
       }
-      misses.push_back(SlotTask{idx, expert_id, std::move(acq.pin), false});
+      misses.push_back(
+          SlotTask{idx, expert_id, std::move(acq.pin), false, coalesced});
     }
   }
 
@@ -241,13 +249,55 @@ bool LookaheadExpertScheduler::execute_layer_lossless(
   // compute EVERY missed expert — never dropping or substituting any expert!
   for (auto &task : misses) {
     const auto wait_start = std::chrono::steady_clock::now();
-    const bool ready = task.pin->wait_until_ready();
+    bool ready = task.pin->wait_until_ready();
     const auto wait_end = std::chrono::steady_clock::now();
     const double stall_ms =
         std::chrono::duration<double, std::milli>(wait_end - wait_start).count();
     {
       std::lock_guard lock(metrics_mu_);
       io_stall_ms_ += stall_ms;
+    }
+    if (!ready && task.coalesced_in_flight) {
+      // A coalesced prefetch may have been cancelled by concurrent park_memory
+      // / trim. Drop the cancelled slab pin and perform a guaranteed Demand
+      // load so execution remains strictly lossless.
+      task.pin.reset();
+      const LfmeSlotLocation *loc = pack_.find_slot(layer_L, task.expert_id);
+      if (loc && loc->shard_index < shard_handles_.size()) {
+        for (int attempt = 0; attempt < 4 && !ready; ++attempt) {
+          auto racq = cache_.acquire_or_reserve(
+              ExpertKey{layer_L, task.expert_id}, loc->slot.payload_bytes,
+              loc->slot.aligned_bytes);
+          if (!racq.pin)
+            break;
+          if (racq.cache_hit) {
+            task.pin = std::move(racq.pin);
+            ready = true;
+            break;
+          }
+          if (racq.needs_load) {
+            std::string rerr;
+            const bool ok = io_.read_aligned(
+                shard_handles_[loc->shard_index], loc->slot.file_offset,
+                racq.pin->buffer.data(),
+                static_cast<std::size_t>(loc->slot.aligned_bytes), rerr);
+            if (ok) {
+              racq.pin->mark_ready();
+              task.pin = std::move(racq.pin);
+              ready = true;
+              break;
+            }
+            racq.pin->mark_failed();
+            racq.pin->park_deferred.store(true, std::memory_order_seq_cst);
+            break;
+          }
+          if (racq.pin->wait_until_ready()) {
+            task.pin = std::move(racq.pin);
+            ready = true;
+            break;
+          }
+        }
+      }
     }
     if (!ready) {
       if (error)

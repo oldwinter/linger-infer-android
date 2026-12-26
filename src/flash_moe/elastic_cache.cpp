@@ -355,6 +355,8 @@ ParkMemoryStats ElasticExpertCache::park_memory(std::uint32_t target_free_mb) {
     // of pin_count closes the Dekker race with PinGuard::reset().
     if (freed < target_free_bytes) {
       for (auto &s : pinned) {
+        if (target_free_bytes > 0 && freed >= target_free_bytes)
+          break;
         s->park_deferred.store(true, std::memory_order_seq_cst);
         if (s->pin_count.load(std::memory_order_seq_cst) == 0 &&
             s->state.load(std::memory_order_acquire) != SlabState::Loading) {
@@ -368,8 +370,8 @@ ParkMemoryStats ElasticExpertCache::park_memory(std::uint32_t target_free_mb) {
             ++stats.evicted_slabs;
             slabs_.erase(it);
             to_release.push_back(s);
-            continue;
           }
+          continue;
         }
         ++stats.deferred_pinned_slabs;
       }

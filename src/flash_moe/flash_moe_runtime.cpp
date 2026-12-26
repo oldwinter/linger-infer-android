@@ -69,6 +69,9 @@ void FlashMoeRuntime::close() {
 ParkMemoryStats FlashMoeRuntime::park_memory(std::uint32_t target_free_mb) {
   if (!cache_)
     return ParkMemoryStats{};
+  if (io_) {
+    io_->cancel_and_drain_prefetches();
+  }
   return cache_->park_memory(target_free_mb);
 }
 
@@ -85,6 +88,9 @@ FlashMoeRuntime::handle_android_trim(std::int32_t android_trim_level) {
       io_->set_pressure_level(1);
     else
       io_->set_pressure_level(0);
+    if (android_trim_level > 0) {
+      io_->cancel_and_drain_prefetches();
+    }
   }
   return cache_->handle_android_trim(android_trim_level);
 }

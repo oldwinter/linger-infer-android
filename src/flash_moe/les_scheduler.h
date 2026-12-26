@@ -58,6 +58,10 @@ public:
   std::size_t prefetch_layer(std::uint32_t next_layer,
                              const std::vector<std::uint32_t> &predicted);
 
+  // Cancels queued prefetches and drains any in-flight prefetch reads so
+  // subsequent park_memory calls can synchronously reclaim all prefetch slabs.
+  void cancel_and_drain_prefetches();
+
   // Strictly lossless MoE layer execution:
   // 1. Partitions routed_experts into S_hit (resident) and S_miss (in-flight or cold).
   // 2. Starts missing flash reads immediately (coalescing in-flight prefetches).

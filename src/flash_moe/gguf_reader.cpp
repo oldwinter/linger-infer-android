@@ -386,11 +386,18 @@ bool parse_gguf_file(const std::filesystem::path &path, GgufFileInfo &out,
       error = "truncated GGUF tensor type/offset for " + info.name;
       return false;
     }
+    std::uint64_t block_elems = 0;
+    std::uint64_t block_bytes = 0;
+    if (!ggml_type_block_info(info.ggml_type, block_elems, block_bytes)) {
+      error = "unsupported ggml_type=" + std::to_string(info.ggml_type) +
+              " for tensor " + info.name;
+      return false;
+    }
     info.byte_size =
         ggml_tensor_byte_size(info.ggml_type, info.ne, info.n_dims);
     if (info.byte_size == 0) {
-      error = "unsupported ggml_type=" + std::to_string(info.ggml_type) +
-              " for tensor " + info.name;
+      error = "invalid tensor dimensions or byte-size overflow for tensor " +
+              info.name;
       return false;
     }
     out.tensors.push_back(std::move(info));

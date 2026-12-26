@@ -54,15 +54,37 @@ plan_chunked_kv_sync(const std::vector<std::int32_t> &cached_kv,
                      const std::vector<std::int32_t> &target_history,
                      std::size_t max_batch_tokens);
 
-// Tracks accepted target hidden state and KV rollback/seed positions for Qwen4
-// native MTP drafting so partial rejection never reads a rejected draft row.
+// Tracks per-position target hidden states and MTP KV rollback/seed positions
+// for Qwen4/Qwen35/Step35/Gemma4 native MTP drafting so partial rejection never
+// reads a rejected draft row and draft-loop KV cells never duplicate.
 struct MtpDraftState {
+  static constexpr std::size_t kNoDraftTail = static_cast<std::size_t>(-1);
+
   std::vector<float> accepted_hidden;
   std::vector<std::int32_t> mtp_kv_tokens;
+  std::size_t draft_kv_start = kNoDraftTail;
+
+  // Per-position target tokens and real target h_nextn rows captured during
+  // target prefill and verify batches. Flat storage: row `pos` lives at
+  // `[pos * n_embd_nextn, (pos + 1) * n_embd_nextn)`.
+  std::vector<std::int32_t> target_tokens;
+  std::vector<std::uint8_t> target_hidden_valid;
+  std::vector<float> target_hiddens;
+
   std::size_t n_embd_nextn = 0;
   bool has_valid_hidden = false;
 
   void reset(std::size_t embd_dim = 0);
+
+  // Explicit non-negative dense row index for the last token of a batch.
+  // Never returns -1 for non-empty batches so unmasked
+  // llama_get_embeddings_nextn_ith() never aborts.
+  static std::int32_t
+  last_batch_row_index(std::size_t batch_token_count) noexcept {
+    return batch_token_count > 0
+               ? static_cast<std::int32_t>(batch_token_count - 1)
+               : -1;
+  }
 
   // For a verify batch [previous, d_0, ..., d_{K-1}], index `accepted_count`
   // is the exact last accepted token (0 if all drafts rejected, K if all
@@ -73,6 +95,20 @@ struct MtpDraftState {
   }
 
   void capture_hidden(const float *hidden_row, std::size_t dim);
+
+  // Records a real target hidden row h_pos for token decoded at `pos` and
+  // updates `accepted_hidden`.
+  void record_target_hidden(std::size_t pos, std::int32_t token,
+                            const float *hidden_row, std::size_t dim);
+
+  // Returns real target hidden row h_{mtp_pos - 1} paired with token at
+  // `mtp_pos`, or nullptr for mtp_pos == 0 / missing row.
+  const float *hidden_for_mtp_pos(std::size_t mtp_pos) const noexcept;
+
+  void truncate_kv_to(std::size_t new_len);
+  void record_synced_kv_tokens(const std::int32_t *tokens, std::size_t count);
+  void record_draft_kv_token(std::int32_t token);
+
   DraftKvSyncPlan plan_kv_sync(const std::vector<std::int32_t> &history,
                                std::size_t max_batch_tokens) const;
 };

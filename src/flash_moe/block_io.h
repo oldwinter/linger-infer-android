@@ -119,6 +119,11 @@ public:
                                IoPriority priority,
                                std::function<void(bool)> completion = nullptr);
 
+  // Cancels all queued Prefetch jobs immediately (invoking their cancellation
+  // completions outside queue_mu_) and waits until any currently-executing
+  // Prefetch read on worker threads finishes (including its completion).
+  void cancel_and_drain_prefetches();
+
   // Adaptive throttling controls (0 = normal, 1 = moderate, 2 = high, 3 = critical).
   void set_pressure_level(std::uint32_t level);
   void refresh_system_pressure();
@@ -174,9 +179,12 @@ private:
 
   std::mutex queue_mu_;
   std::condition_variable queue_cv_;
+  std::condition_variable prefetch_drained_cv_;
   std::priority_queue<IoJob> queue_;
   std::uint64_t next_seq_ = 1;
   bool stop_ = false;
+  std::size_t active_prefetch_workers_ = 0;
+  std::atomic<std::size_t> prefetch_quiesce_depth_{0};
   std::vector<std::thread> workers_;
 
   std::atomic<std::uint64_t> bytes_read_{0};

@@ -797,6 +797,10 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
     std::shared_ptr<linger::engram::EngramOffloadStore> old_engram;
     {
     std::unique_lock generation_lock(handle->generation_mu);
+    if (handle->destroying.load(std::memory_order_acquire)) {
+      set_error(error, error_cap, "engine is destroying");
+      return -3;
+    }
     std::lock_guard lock(handle->state_mu);
     if (handle->destroying.load(std::memory_order_acquire)) {
       set_error(error, error_cap, "engine is destroying");
@@ -1022,12 +1026,13 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
       const bool shared_mem = (llama_get_ctx_other(mtp_ctx) == tgt_ctx);
       const int32_t n_mtp_heads =
           std::max<int32_t>(1, llama_model_n_layer_nextn(tgt_model));
+      const bool chain_heads = (n_mtp_heads > 1) && !shared_mem;
       const size_t mtp_n_batch =
           std::max<size_t>(1, static_cast<size_t>(llama_n_batch(mtp_ctx)));
       handle->spec_decoder.set_draft_provider(
-          [mtp_ctx, mtp_state, shared_mem, n_mtp_heads, mtp_n_batch](
-              const std::vector<int32_t> &history,
-              std::size_t max_draft) -> std::vector<int32_t> {
+          [mtp_ctx, mtp_state, shared_mem, chain_heads, n_mtp_heads,
+           mtp_n_batch](const std::vector<int32_t> &history,
+                        std::size_t max_draft) -> std::vector<int32_t> {
             if (history.empty() || max_draft == 0 || !mtp_state ||
                 !mtp_state->has_valid_hidden || mtp_state->n_embd_nextn == 0)
               return {};
@@ -1037,85 +1042,171 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
             const std::vector<int32_t> prefix(
                 history.begin(),
                 history.begin() + static_cast<std::ptrdiff_t>(prefix_len));
+            auto *mtp_mem = llama_get_memory(mtp_ctx);
+
             if (!shared_mem) {
-              // Keep mtp_context KV synchronized with accepted prefix, rolling
-              // back any stale draft/rejected entries and chunking <= n_batch.
+              // Keep mtp_context KV synchronized with accepted prefix, always
+              // rolling back any unverified draft-loop / rejected KV cells
+              // before re-prefilling so no duplicate KV cells can ever form.
               const auto plan = mtp_state->plan_kv_sync(prefix, mtp_n_batch);
               if (plan.needs_rollback) {
-                llama_memory_seq_rm(llama_get_memory(mtp_ctx), 0,
+                llama_memory_seq_rm(mtp_mem, 0,
                                     static_cast<llama_pos>(plan.common_prefix),
                                     -1);
-                mtp_state->mtp_kv_tokens.resize(plan.common_prefix);
+                mtp_state->truncate_kv_to(plan.common_prefix);
               }
               std::vector<float> zero_state(n_embd, 0.0f);
               for (const auto &chunk : plan.chunks) {
+                const int32_t sync_heads = chain_heads ? n_mtp_heads : 1;
+                bool chunk_ok = true;
+                for (int32_t head = 0; head < sync_heads; ++head) {
+                  if (chain_heads) {
+                    llama_memory_seq_rm(
+                        mtp_mem, 0, static_cast<llama_pos>(chunk.start_pos),
+                        -1);
+                    llama_set_nextn_layer_offset(mtp_ctx, head);
+                  }
+                  llama_batch_ext *b = llama_batch_ext_init(mtp_ctx);
+                  if (!b) {
+                    chunk_ok = false;
+                    break;
+                  }
+                  bool ok = true;
+                  for (size_t i = 0; i < chunk.count; ++i) {
+                    const size_t pos_idx = chunk.start_pos + i;
+                    const int32_t idx = llama_batch_ext_add_token(
+                        b, 0, static_cast<llama_token>(prefix[pos_idx]));
+                    const llama_pos pos = static_cast<llama_pos>(pos_idx);
+                    const float *h_row = mtp_state->hidden_for_mtp_pos(pos_idx);
+                    const llama_embd embd{h_row ? h_row : zero_state.data(), 1,
+                                          n_embd};
+                    ok = idx >= 0 && llama_batch_ext_set_pos(b, idx, &pos) &&
+                         llama_batch_ext_set_embd_state(b, idx, embd) &&
+                         llama_batch_ext_set_output_logits(b, idx, false);
+                    if (!ok)
+                      break;
+                  }
+                  const int rc =
+                      ok ? llama_process(mtp_ctx, LLAMA_PROCESS_TYPE_DECODE, b)
+                         : -1;
+                  llama_batch_ext_free(b);
+                  if (rc != 0) {
+                    chunk_ok = false;
+                    break;
+                  }
+                }
+                if (chain_heads) {
+                  llama_set_nextn_layer_offset(mtp_ctx, 0);
+                }
+                if (!chunk_ok)
+                  return {};
+                mtp_state->record_synced_kv_tokens(
+                    prefix.data() + chunk.start_pos, chunk.count);
+              }
+              // Guarantee clean KV boundary at prefix_len before drafting.
+              llama_memory_seq_rm(mtp_mem, 0,
+                                  static_cast<llama_pos>(prefix_len), -1);
+              mtp_state->truncate_kv_to(prefix_len);
+            }
+
+            std::vector<int32_t> drafted;
+            const std::size_t steps =
+                chain_heads ? std::min<std::size_t>(
+                                  max_draft, static_cast<std::size_t>(n_mtp_heads))
+                            : max_draft;
+            llama_sampler *greedy = llama_sampler_init_greedy();
+            if (!greedy)
+              return {};
+            const llama_token last_tok =
+                static_cast<llama_token>(history.back());
+            const llama_pos base_pos = static_cast<llama_pos>(prefix_len);
+
+            if (chain_heads) {
+              // Multi-head chained MTP (e.g. Step35): reset KV at pos0 per head
+              // and re-add [last_tok, drafted...] with chained hidden states,
+              // matching third_party/llama.cpp/common/speculative.cpp.
+              std::vector<float> chain_h = mtp_state->accepted_hidden;
+              for (std::size_t s = 0; s < steps; ++s) {
+                llama_memory_seq_rm(mtp_mem, 0, base_pos, -1);
+                mtp_state->truncate_kv_to(prefix_len);
+                llama_set_nextn_layer_offset(mtp_ctx, static_cast<int32_t>(s));
                 llama_batch_ext *b = llama_batch_ext_init(mtp_ctx);
                 if (!b)
-                  return {};
+                  break;
+                const std::size_t n_rows = drafted.size() + 1;
                 bool ok = true;
-                for (size_t i = 0; i < chunk.count; ++i) {
-                  const size_t pos_idx = chunk.start_pos + i;
-                  const int32_t idx = llama_batch_ext_add_token(
-                      b, 0, static_cast<llama_token>(prefix[pos_idx]));
-                  const llama_pos pos = static_cast<llama_pos>(pos_idx);
-                  const llama_embd embd{zero_state.data(), 1, n_embd};
+                int32_t last_idx = -1;
+                for (std::size_t t = 0; t < n_rows; ++t) {
+                  const llama_token tok =
+                      (t == 0) ? last_tok : static_cast<llama_token>(drafted[t - 1]);
+                  const int32_t idx = llama_batch_ext_add_token(b, 0, tok);
+                  const llama_pos pos = base_pos + static_cast<llama_pos>(t);
+                  const llama_embd embd{chain_h.data() + t * n_embd, 1, n_embd};
+                  const bool is_last = (t + 1 == n_rows);
                   ok = idx >= 0 && llama_batch_ext_set_pos(b, idx, &pos) &&
                        llama_batch_ext_set_embd_state(b, idx, embd) &&
-                       llama_batch_ext_set_output_logits(b, idx, false);
+                       llama_batch_ext_set_output_logits(b, idx, is_last);
                   if (!ok)
                     break;
+                  last_idx = idx;
                 }
+                const int rc =
+                    (ok && last_idx >= 0)
+                        ? llama_process(mtp_ctx, LLAMA_PROCESS_TYPE_DECODE, b)
+                        : -1;
+                llama_batch_ext_free(b);
+                if (rc != 0)
+                  break;
+                for (std::size_t t = 0; t < n_rows; ++t) {
+                  const int32_t tok = (t == 0) ? static_cast<int32_t>(last_tok)
+                                               : drafted[t - 1];
+                  mtp_state->record_draft_kv_token(tok);
+                }
+                const llama_token sampled =
+                    llama_sampler_sample(greedy, mtp_ctx, last_idx);
+                drafted.push_back(static_cast<int32_t>(sampled));
+                const float *next_h =
+                    llama_get_embeddings_nextn_ith(mtp_ctx, last_idx);
+                if (!next_h)
+                  break;
+                chain_h.insert(chain_h.end(), next_h, next_h + n_embd);
+              }
+              llama_set_nextn_layer_offset(mtp_ctx, 0);
+            } else {
+              llama_token cur_tok = last_tok;
+              std::vector<float> cur_state = mtp_state->accepted_hidden;
+              for (std::size_t s = 0; s < steps; ++s) {
+                llama_batch_ext *b = llama_batch_ext_init(mtp_ctx);
+                if (!b)
+                  break;
+                const int32_t idx = llama_batch_ext_add_token(b, 0, cur_tok);
+                const llama_pos pos =
+                    shared_mem ? base_pos
+                               : (base_pos + static_cast<llama_pos>(s));
+                const llama_embd embd{cur_state.data(), 1, n_embd};
+                const bool ok =
+                    idx >= 0 && llama_batch_ext_set_pos(b, idx, &pos) &&
+                    llama_batch_ext_set_embd_state(b, idx, embd) &&
+                    llama_batch_ext_set_output_logits(b, idx, true);
                 const int rc =
                     ok ? llama_process(mtp_ctx, LLAMA_PROCESS_TYPE_DECODE, b)
                        : -1;
                 llama_batch_ext_free(b);
                 if (rc != 0)
-                  return {};
-                mtp_state->mtp_kv_tokens.insert(
-                    mtp_state->mtp_kv_tokens.end(),
-                    prefix.begin() + static_cast<std::ptrdiff_t>(chunk.start_pos),
-                    prefix.begin() +
-                        static_cast<std::ptrdiff_t>(chunk.start_pos + chunk.count));
+                  break;
+                if (!shared_mem) {
+                  mtp_state->record_draft_kv_token(
+                      static_cast<int32_t>(cur_tok));
+                }
+                cur_tok = llama_sampler_sample(greedy, mtp_ctx, idx);
+                drafted.push_back(static_cast<int32_t>(cur_tok));
+                const float *next_h =
+                    llama_get_embeddings_nextn_ith(mtp_ctx, idx);
+                if (!next_h)
+                  break;
+                cur_state.assign(next_h, next_h + n_embd);
               }
-              // Drop any draft tail at or past base_pos before drafting.
-              llama_memory_seq_rm(llama_get_memory(mtp_ctx), 0,
-                                  static_cast<llama_pos>(prefix_len), -1);
             }
-
-            std::vector<int32_t> drafted;
-            const std::size_t steps = std::min<std::size_t>(
-                max_draft, static_cast<std::size_t>(n_mtp_heads));
-            llama_sampler *greedy = llama_sampler_init_greedy();
-            if (!greedy)
-              return {};
-            llama_token cur_tok = static_cast<llama_token>(history.back());
-            const llama_pos base_pos = static_cast<llama_pos>(prefix_len);
-            std::vector<float> cur_state = mtp_state->accepted_hidden;
-            for (std::size_t s = 0; s < steps; ++s) {
-              llama_set_nextn_layer_offset(mtp_ctx, static_cast<int32_t>(s));
-              llama_batch_ext *b = llama_batch_ext_init(mtp_ctx);
-              if (!b)
-                break;
-              const int32_t idx = llama_batch_ext_add_token(b, 0, cur_tok);
-              const llama_pos pos = base_pos + static_cast<llama_pos>(s);
-              const llama_embd embd{cur_state.data(), 1, n_embd};
-              const bool ok =
-                  idx >= 0 && llama_batch_ext_set_pos(b, idx, &pos) &&
-                  llama_batch_ext_set_embd_state(b, idx, embd) &&
-                  llama_batch_ext_set_output_logits(b, idx, true);
-              const int rc =
-                  ok ? llama_process(mtp_ctx, LLAMA_PROCESS_TYPE_DECODE, b) : -1;
-              llama_batch_ext_free(b);
-              if (rc != 0)
-                break;
-              cur_tok = llama_sampler_sample(greedy, mtp_ctx, -1);
-              drafted.push_back(static_cast<int32_t>(cur_tok));
-              const float *next_h = llama_get_embeddings_nextn_ith(mtp_ctx, -1);
-              if (!next_h)
-                break;
-              cur_state.assign(next_h, next_h + n_embd);
-            }
-            llama_set_nextn_layer_offset(mtp_ctx, 0);
             llama_sampler_free(greedy);
             return drafted;
           });
@@ -1264,12 +1355,12 @@ static bool generation_cancelled(const std::atomic<bool> &destroying,
          (cancelled_seq != 0 && cancelled_seq == active.load());
 }
 
-static int decode_tokens(llama_context *context,
-                         const std::vector<llama_token> &tokens,
-                         uint32_t batch_size,
-                         const std::atomic<bool> &destroying,
-                         const std::atomic<uint64_t> &active,
-                         const std::atomic<uint64_t> &cancelled) {
+static int decode_tokens(
+    llama_context *context, const std::vector<llama_token> &tokens,
+    uint32_t batch_size, const std::atomic<bool> &destroying,
+    const std::atomic<uint64_t> &active, const std::atomic<uint64_t> &cancelled,
+    linger::speculative::MtpDraftState *mtp_state = nullptr,
+    bool mtp_shared_mem = false) {
   for (size_t offset = 0; offset < tokens.size(); offset += batch_size) {
     const size_t count = std::min<size_t>(batch_size, tokens.size() - offset);
     llama_batch_ext *batch = llama_batch_ext_init(context);
@@ -1295,6 +1386,28 @@ static int decode_tokens(llama_context *context,
     llama_batch_ext_free(batch);
     if (result != 0 || generation_cancelled(destroying, active, cancelled)) {
       return result == 0 ? 2 : result;
+    }
+    if (mtp_state && mtp_state->n_embd_nextn > 0 && count > 0) {
+      if (!mtp_shared_mem) {
+        // Target context is unmasked: read dense rows 0..count-1 explicitly
+        // (never -1!) and store real per-token target hidden states.
+        for (size_t i = 0; i < count; ++i) {
+          const float *h =
+              llama_get_embeddings_nextn_ith(context, static_cast<int32_t>(i));
+          mtp_state->record_target_hidden(
+              offset + i, static_cast<int32_t>(tokens[offset + i]), h,
+              mtp_state->n_embd_nextn);
+        }
+      } else if (offset + count == tokens.size()) {
+        // Shared-mem masked target context: last token in batch has
+        // output_logits == true; use explicit non-negative row index.
+        const int32_t last_idx =
+            linger::speculative::MtpDraftState::last_batch_row_index(count);
+        if (last_idx >= 0) {
+          const float *h = llama_get_embeddings_nextn_ith(context, last_idx);
+          mtp_state->capture_hidden(h, mtp_state->n_embd_nextn);
+        }
+      }
     }
   }
   return 0;
@@ -1729,6 +1842,8 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
               reinterpret_cast<const uint8_t *>(snapshot_payload.data()),
               snapshot_payload.size(), 0) > 0;
     }
+    const bool mtp_shared_mem =
+        (mtp_context != nullptr && llama_get_ctx_other(mtp_context) == context);
     const uint64_t prefill_start = static_cast<uint64_t>(llama_time_us());
     if (restored_snapshot) {
       llama_memory_seq_rm(llama_get_memory(context), 0,
@@ -1742,12 +1857,21 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
                   "llama_decode snapshot tail failed or cancelled");
         return -5;
       }
+      if (active_mtp_state && mtp_context &&
+          active_mtp_state->n_embd_nextn > 0) {
+        const float *h = llama_get_embeddings_nextn_ith(context, 0);
+        active_mtp_state->record_target_hidden(
+            tokens.size() - 1, static_cast<int32_t>(tokens.back()), h,
+            active_mtp_state->n_embd_nextn);
+      }
       next_position = static_cast<llama_pos>(tokens.size());
     } else if (!media_evaluated) {
       if (decode_tokens(context, tokens,
                         std::min<uint32_t>(512, context_capacity),
                         handle->destroying, handle->active_request_seq,
-                        handle->cancelled_request_seq) != 0) {
+                        handle->cancelled_request_seq,
+                        mtp_context ? active_mtp_state.get() : nullptr,
+                        mtp_shared_mem) != 0) {
         finish_turn();
         set_error(error, error_cap, "llama_decode prefill failed or cancelled");
         return -5;
@@ -1755,10 +1879,6 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
       next_position = static_cast<llama_pos>(tokens.size());
     }
     const uint64_t ttft = static_cast<uint64_t>(llama_time_us()) - prefill_start;
-    if (active_mtp_state && mtp_context) {
-      const float *h = llama_get_embeddings_nextn_ith(context, -1);
-      active_mtp_state->capture_hidden(h, active_mtp_state->n_embd_nextn);
-    }
     if (!media_evaluated && !restored_snapshot && !handle->kv_dir.empty()) {
       const size_t state_size = llama_state_seq_get_size(context, 0);
       if (state_size > 0) {
@@ -1883,14 +2003,27 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
         const auto ver =
             handle->spec_decoder.verify_greedy_tokens(draft_ids, target_picks);
 
-        // Capture exact accepted token's target hidden row BEFORE rollback!
-        if (active_mtp_state && mtp_context) {
-          const int32_t accepted_idx =
-              linger::speculative::MtpDraftState::accepted_verify_batch_index(
-                  ver.accepted_count);
-          const float *h =
-              llama_get_embeddings_nextn_ith(context, accepted_idx);
-          active_mtp_state->capture_hidden(h, active_mtp_state->n_embd_nextn);
+        // Capture real target hidden rows for all accepted tokens BEFORE KV
+        // rollback (explicit non-negative indices 0..accepted_count, never -1).
+        if (active_mtp_state && mtp_context &&
+            active_mtp_state->n_embd_nextn > 0) {
+          if (!mtp_shared_mem) {
+            for (size_t k = 0; k <= ver.accepted_count; ++k) {
+              const float *hk = llama_get_embeddings_nextn_ith(
+                  context, static_cast<int32_t>(k));
+              active_mtp_state->record_target_hidden(
+                  static_cast<size_t>(next_position) + k,
+                  static_cast<int32_t>(verify_seq[k]), hk,
+                  active_mtp_state->n_embd_nextn);
+            }
+          } else {
+            const int32_t accepted_idx =
+                linger::speculative::MtpDraftState::accepted_verify_batch_index(
+                    ver.accepted_count);
+            const float *h =
+                llama_get_embeddings_nextn_ith(context, accepted_idx);
+            active_mtp_state->capture_hidden(h, active_mtp_state->n_embd_nextn);
+          }
         }
 
         // Roll back KV entries for rejected draft tokens (if any) so target
@@ -1923,9 +2056,13 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
                        handle->cancelled_request_seq) != 0) {
           break;
         }
-        if (active_mtp_state && mtp_context) {
+        if (active_mtp_state && mtp_context &&
+            active_mtp_state->n_embd_nextn > 0) {
           const float *h = llama_get_embeddings_nextn_ith(context, 0);
-          active_mtp_state->capture_hidden(h, active_mtp_state->n_embd_nextn);
+          active_mtp_state->record_target_hidden(
+              static_cast<size_t>(next_position),
+              static_cast<int32_t>(previous), h,
+              active_mtp_state->n_embd_nextn);
         }
         ++next_position;
         previous = llama_sampler_sample(sampler, context, -1);
@@ -2099,6 +2236,9 @@ extern "C" int linger_infer_cancel(LingerEngineHandle *handle,
   try {
     if (!handle)
       return -1;
+    HandleCallGuard call_guard(handle);
+    if (!call_guard.acquired())
+      return -2;
     std::lock_guard lock(handle->state_mu);
     const uint64_t active = handle->active_request_seq.load();
     if (request_seq == 0) {

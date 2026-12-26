@@ -405,13 +405,13 @@ void BlockIoEngine::shutdown() {
   queue_cv_.notify_all();
 
   for (auto &job : cancelled) {
-    if (job.priority == IoPriority::Prefetch) {
-      inflight_prefetches_.fetch_sub(1, std::memory_order_relaxed);
-    }
     if (job.completion)
       job.completion(false);
     if (job.promise)
       job.promise->set_value(false);
+    if (job.priority == IoPriority::Prefetch) {
+      inflight_prefetches_.fetch_sub(1, std::memory_order_acq_rel);
+    }
   }
 
   for (auto &t : workers_) {
@@ -629,29 +629,70 @@ std::future<bool> BlockIoEngine::read_async(
     IoPriority priority, std::function<void(bool)> completion) {
   auto prom = std::make_shared<std::promise<bool>>();
   auto fut = prom->get_future();
-  if (priority == IoPriority::Prefetch) {
-    inflight_prefetches_.fetch_add(1, std::memory_order_relaxed);
-  }
+  bool rejected = false;
   {
     std::lock_guard lock(queue_mu_);
-    if (stop_) {
-      if (priority == IoPriority::Prefetch)
-        inflight_prefetches_.fetch_sub(1, std::memory_order_relaxed);
-      prom->set_value(false);
-      if (completion)
-        completion(false);
-      return fut;
+    if (stop_ || (priority == IoPriority::Prefetch &&
+                  prefetch_quiesce_depth_.load(std::memory_order_acquire) > 0)) {
+      rejected = true;
+    } else {
+      if (priority == IoPriority::Prefetch) {
+        inflight_prefetches_.fetch_add(1, std::memory_order_acq_rel);
+      }
+      queue_.push(IoJob{priority, next_seq_++, shard_handle, offset, dst,
+                        length, prom, std::move(completion)});
     }
-    queue_.push(IoJob{priority, next_seq_++, shard_handle, offset, dst, length,
-                      std::move(prom), std::move(completion)});
+  }
+  if (rejected) {
+    if (completion)
+      completion(false);
+    prom->set_value(false);
+    return fut;
   }
   queue_cv_.notify_one();
   return fut;
 }
 
+void BlockIoEngine::cancel_and_drain_prefetches() {
+  std::vector<IoJob> cancelled;
+  {
+    std::lock_guard lock(queue_mu_);
+    prefetch_quiesce_depth_.fetch_add(1, std::memory_order_acq_rel);
+    std::priority_queue<IoJob> remaining;
+    while (!queue_.empty()) {
+      IoJob job = std::move(const_cast<IoJob &>(queue_.top()));
+      queue_.pop();
+      if (job.priority == IoPriority::Prefetch) {
+        cancelled.push_back(std::move(job));
+      } else {
+        remaining.push(std::move(job));
+      }
+    }
+    queue_ = std::move(remaining);
+  }
+
+  // Invoke cancellation completions outside queue_mu_ so PinGuard::reset()
+  // never nests ElasticExpertCache::mu_ inside queue_mu_.
+  for (auto &job : cancelled) {
+    if (job.completion)
+      job.completion(false);
+    if (job.promise)
+      job.promise->set_value(false);
+    inflight_prefetches_.fetch_sub(1, std::memory_order_acq_rel);
+  }
+
+  {
+    std::unique_lock lock(queue_mu_);
+    prefetch_drained_cv_.wait(
+        lock, [&] { return active_prefetch_workers_ == 0; });
+    prefetch_quiesce_depth_.fetch_sub(1, std::memory_order_acq_rel);
+  }
+}
+
 void BlockIoEngine::worker_loop() {
   while (true) {
     IoJob job{};
+    bool is_prefetch = false;
     {
       std::unique_lock lock(queue_mu_);
       queue_cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
@@ -659,26 +700,44 @@ void BlockIoEngine::worker_loop() {
         return;
       job = std::move(const_cast<IoJob &>(queue_.top()));
       queue_.pop();
-    }
-
-    // Adaptive micro-pacing for low-priority prefetches under memory/thermal
-    // pressure so foreground UI frames avoid I/O saturation jank.
-    if (cfg_.adaptive_throttle && job.priority == IoPriority::Prefetch) {
-      const std::uint32_t level = pressure_level_.load(std::memory_order_relaxed);
-      if (level >= 2) {
-        std::this_thread::sleep_for(std::chrono::microseconds(250 * level));
+      is_prefetch = (job.priority == IoPriority::Prefetch);
+      if (is_prefetch) {
+        ++active_prefetch_workers_;
       }
     }
 
-    std::string err;
-    const bool ok =
-        read_aligned(job.shard_handle, job.offset, job.dst, job.length, err);
-    if (job.priority == IoPriority::Prefetch) {
-      inflight_prefetches_.fetch_sub(1, std::memory_order_relaxed);
+    bool ok = false;
+    if (is_prefetch &&
+        prefetch_quiesce_depth_.load(std::memory_order_acquire) > 0) {
+      ok = false;
+    } else {
+      // Adaptive micro-pacing for low-priority prefetches under memory/thermal
+      // pressure so foreground UI frames avoid I/O saturation jank.
+      if (cfg_.adaptive_throttle && is_prefetch) {
+        const std::uint32_t level =
+            pressure_level_.load(std::memory_order_relaxed);
+        if (level >= 2) {
+          std::this_thread::sleep_for(std::chrono::microseconds(250 * level));
+        }
+      }
+
+      std::string err;
+      ok = read_aligned(job.shard_handle, job.offset, job.dst, job.length, err);
     }
+
     if (job.completion)
       job.completion(ok);
-    job.promise->set_value(ok);
+    if (job.promise)
+      job.promise->set_value(ok);
+
+    if (is_prefetch) {
+      inflight_prefetches_.fetch_sub(1, std::memory_order_acq_rel);
+      std::lock_guard lock(queue_mu_);
+      if (active_prefetch_workers_ > 0)
+        --active_prefetch_workers_;
+      if (active_prefetch_workers_ == 0)
+        prefetch_drained_cv_.notify_all();
+    }
   }
 }
 
@@ -719,9 +778,11 @@ std::size_t BlockIoEngine::max_prefetch_inflight() const {
 }
 
 bool BlockIoEngine::allow_prefetch_enqueue() const {
+  if (prefetch_quiesce_depth_.load(std::memory_order_acquire) > 0)
+    return false;
   const std::size_t limit = max_prefetch_inflight();
   return limit > 0 &&
-         inflight_prefetches_.load(std::memory_order_relaxed) < limit;
+         inflight_prefetches_.load(std::memory_order_acquire) < limit;
 }
 
 IoBackendKind BlockIoEngine::active_backend() const {
