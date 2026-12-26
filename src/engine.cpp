@@ -1,5 +1,10 @@
+#include "engram/engram_store.h"
+#include "flash_moe/flash_moe_runtime.h"
+#include "flash_moe/gguf_reader.h"
 #include "linger_infer_capi.h"
 #include "prompt_utils.h"
+#include "speculative/speculative_decoder.h"
+
 #if defined(LINGER_WITH_LLAMA)
 #include "ggml-backend.h"
 #include "llama.h"
@@ -18,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -28,40 +34,71 @@
 
 namespace fs = std::filesystem;
 namespace {
+
+constexpr uint32_t kAbiV1 = LINGER_INFER_ABI_VERSION_V1;
+constexpr uint32_t kAbiV2 = LINGER_INFER_ABI_VERSION_V2;
 constexpr uint32_t kAbi = LINGER_INFER_ABI_VERSION;
+
 void set_error(char *dst, size_t cap, const std::string &message) {
   if (dst && cap) {
     std::strncpy(dst, message.c_str(), cap - 1);
     dst[cap - 1] = 0;
   }
 }
-bool input_ok(uint32_t size, uint32_t abi, size_t minimum) {
-  return abi == kAbi && size >= minimum;
+
+bool input_ok_versioned(uint32_t size, uint32_t abi, size_t v1_min,
+                        size_t v2_min) {
+  if (abi == kAbiV1)
+    return size >= v1_min;
+  if (abi == kAbiV2)
+    return size >= v2_min;
+  return false;
 }
-template <typename T> T copy_input(const T *source) {
+
+template <typename T>
+T copy_input_versioned(const T *source, size_t v1_prefix_bytes) {
   T output{};
-  if (source)
-    std::memcpy(&output, source,
-                std::min<size_t>(source->struct_size, sizeof(output)));
+  if (!source)
+    return output;
+  const size_t cap =
+      source->abi_version == kAbiV1 ? v1_prefix_bytes : sizeof(output);
+  std::memcpy(&output, source,
+              std::min<size_t>(source->struct_size, cap));
   return output;
 }
-template <typename T> bool output_ok(const T *output) {
-  return output && output->struct_size >= sizeof(uint32_t) * 2 &&
-         output->abi_version == kAbi;
+
+template <typename T>
+bool output_ok_versioned(const T *output, size_t v1_min, size_t v2_min) {
+  if (!output)
+    return false;
+  if (output->abi_version == kAbiV1)
+    return output->struct_size >= v1_min;
+  if (output->abi_version == kAbiV2)
+    return output->struct_size >= v2_min;
+  return false;
 }
-template <typename T> void copy_output(T *destination, const T &value) {
+
+template <typename T>
+void copy_output_versioned(T *destination, const T &value,
+                           size_t v1_prefix_bytes) {
   if (!destination)
     return;
-  const auto n = std::min<size_t>(destination->struct_size, sizeof(value));
+  const uint32_t caller_abi = destination->abi_version;
+  const size_t max_bytes =
+      caller_abi == kAbiV1 ? v1_prefix_bytes : sizeof(value);
+  const size_t n = std::min<size_t>(destination->struct_size, max_bytes);
   std::memcpy(destination, &value, n);
   destination->struct_size = static_cast<uint32_t>(n);
+  destination->abi_version = caller_abi;
 }
+
 std::string read_file(const char *path) {
   std::ifstream file(path ? path : "");
   std::stringstream content;
   content << file.rdbuf();
   return content.str();
 }
+
 bool feature_token(const std::string &text, const char *wanted) {
   std::istringstream lines(text);
   std::string line, key, value;
@@ -82,6 +119,7 @@ bool feature_token(const std::string &text, const char *wanted) {
   }
   return false;
 }
+
 std::vector<std::pair<std::string, long>>
 cpu_frequencies(const std::string &root) {
   std::vector<std::pair<std::string, long>> result;
@@ -100,6 +138,7 @@ cpu_frequencies(const std::string &root) {
   }
   return result;
 }
+
 uint64_t fingerprint_value(std::string_view value) {
   uint64_t hash = 1469598103934665603ull;
   for (const unsigned char byte : value) {
@@ -108,10 +147,12 @@ uint64_t fingerprint_value(std::string_view value) {
   }
   return hash;
 }
+
 std::string fingerprint(const LingerHardwareProbeResult &probe) {
   return std::string(probe.vulkan_device_name) + ":" +
          std::to_string(probe.vulkan_driver_version);
 }
+
 bool write_probe_state(const std::string &path, const std::string &value) {
   if (path.empty())
     return true;
@@ -149,6 +190,7 @@ bool write_probe_state(const std::string &path, const std::string &value) {
     ::close(dir_fd);
   return synced;
 }
+
 std::string probe_state(const char *path) {
   if (path == nullptr || *path == '\0')
     return {};
@@ -157,12 +199,77 @@ std::string probe_state(const char *path) {
     state.pop_back();
   return state;
 }
+
+// Parses both v1 and v2 Vulkan crash sentinel markers (`PENDING:<abi>:<dev>`
+// and `BLACKLISTED:<abi>:<dev>`) so upgrades from v0.1.0 preserve blacklists.
+bool parse_blocked_sentinel(const std::string &state, bool &was_pending,
+                            std::string &abi_tag, std::string &device) {
+  for (uint32_t ver : {kAbiV1, kAbiV2}) {
+    const std::string ver_str = std::to_string(ver);
+    const std::string p_prefix = "PENDING:" + ver_str + ":";
+    const std::string b_prefix = "BLACKLISTED:" + ver_str + ":";
+    if (state.rfind(p_prefix, 0) == 0) {
+      was_pending = true;
+      abi_tag = ver_str;
+      device = state.substr(p_prefix.size());
+      return true;
+    }
+    if (state.rfind(b_prefix, 0) == 0) {
+      was_pending = false;
+      abi_tag = ver_str;
+      device = state.substr(b_prefix.size());
+      return true;
+    }
+  }
+  return false;
+}
+
 uint32_t rss_mb() {
   std::ifstream input("/proc/self/statm");
-  uint64_t pages = 0;
-  input >> pages;
-  return static_cast<uint32_t>(
-      (pages * static_cast<uint64_t>(::sysconf(_SC_PAGESIZE))) / (1024 * 1024));
+  uint64_t vm_pages = 0;
+  uint64_t resident_pages = 0;
+  if (!(input >> vm_pages >> resident_pages))
+    return 0;
+  const uint64_t page_bytes = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
+  return static_cast<uint32_t>((resident_pages * page_bytes) / (1024 * 1024));
+}
+
+uint32_t pss_mb() {
+  std::ifstream input("/proc/self/smaps_rollup");
+  if (!input)
+    return rss_mb();
+  std::string line;
+  while (std::getline(input, line)) {
+    if (line.rfind("Pss:", 0) == 0) {
+      std::istringstream iss(line.substr(4));
+      uint64_t kb = 0;
+      if (iss >> kb) {
+        return static_cast<uint32_t>(kb / 1024ull);
+      }
+    }
+  }
+  return rss_mb();
+}
+
+bool gguf_has_mtp_metadata(const fs::path &model_path) {
+  linger::flash_moe::GgufFileInfo info{};
+  std::string err;
+  if (!linger::flash_moe::parse_gguf_file(model_path, info, err))
+    return false;
+  for (const auto &[k, v] : info.uint_kv) {
+    if ((k.find("nextn_predict_layers") != std::string::npos ||
+         k.find("mtp_num_hidden_layers") != std::string::npos) &&
+        v > 0) {
+      return true;
+    }
+  }
+  for (const auto &t : info.tensors) {
+    if (t.name.find("nextn") != std::string::npos ||
+        t.name.find(".mtp.") != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
 }
 
 class Utf8Assembler {
@@ -237,6 +344,7 @@ private:
   std::string pending_;
   Callback callback_;
 };
+
 #if defined(LINGER_WITH_LLAMA)
 std::once_flag backend_once;
 void init_llama_backend() {
@@ -254,7 +362,14 @@ bool vulkan_backend_available(std::string &name) {
   name = ggml_backend_dev_description(device);
   return true;
 }
+
+bool is_gguf_file(const fs::path &path) {
+  std::ifstream in(path, std::ios::binary);
+  char magic[4]{};
+  return in.read(magic, 4) && std::memcmp(magic, "GGUF", 4) == 0;
+}
 #endif
+
 } // namespace
 
 struct LingerEngineHandle {
@@ -266,13 +381,32 @@ struct LingerEngineHandle {
   std::unordered_set<uint64_t> pending_cancels;
   bool loaded = false, vision_loaded = false;
   uint32_t max_context = 4096, cpu_threads = 1, vision_resolution = 512;
+  uint32_t flash_moe_ram_budget_mb = 512;
   LingerAccelerator accelerator = LINGER_ACCELERATOR_AUTO;
   LingerKvCacheQuant kv = LINGER_KV_Q8_0;
-  std::string model_path, mmproj_path, kv_dir, blacklist_path,
-      backend = "host-mock";
+  LingerSpeculativeMode speculative_mode = LINGER_SPECULATIVE_NONE;
+  bool adaptive_io_throttle = true;
+  bool enable_les_prefetch = true;
+  bool enable_io_uring_probe = true;
+  std::string model_path, mmproj_path, kv_dir, blacklist_path;
+  std::string engram_ple_path, draft_path, experts_dir;
+  std::string backend = "host-mock";
+
+  // v0.2 subsystems held via shared_ptr so linger_infer_park_expert_memory can
+  // reclaim memory concurrently without blocking on generation_mu.
+  std::shared_ptr<linger::flash_moe::FlashMoeRuntime> flash_moe;
+  std::shared_ptr<linger::engram::EngramOffloadStore> engram_store;
+  linger::speculative::SpeculativeDecoder spec_decoder;
+
+  std::atomic<uint64_t> last_park_elapsed_ms{0};
+  std::atomic<uint32_t> last_park_freed_mb{0};
+
 #if defined(LINGER_WITH_LLAMA)
   llama_model *model = nullptr;
   llama_context *context = nullptr;
+  llama_context *mtp_context = nullptr;
+  llama_model *draft_model = nullptr;
+  llama_context *draft_context = nullptr;
   mtmd_context *mmproj = nullptr;
 #endif
 };
@@ -284,12 +418,14 @@ extern "C" const char *linger_infer_engine_version(void) {
 
 extern "C" int linger_infer_probe_hardware(const char *blacklist_path,
                                            LingerHardwareProbeResult *out) {
-  if (!out || !input_ok(out->struct_size, out->abi_version,
-                        LINGER_INFER_HARDWARE_PROBE_RESULT_MIN_SIZE))
+  if (!out ||
+      !output_ok_versioned(out, LINGER_INFER_HARDWARE_PROBE_RESULT_V1_MIN_SIZE,
+                           LINGER_INFER_HARDWARE_PROBE_RESULT_V2_MIN_SIZE))
     return -1;
+  const uint32_t caller_abi = out->abi_version;
   LingerHardwareProbeResult result{};
   result.struct_size = sizeof(result);
-  result.abi_version = kAbi;
+  result.abi_version = caller_abi;
   std::strncpy(result.active_backend, "kleidiai-cpu",
                sizeof(result.active_backend) - 1);
   const auto cpuinfo = read_file("/proc/cpuinfo");
@@ -340,26 +476,25 @@ extern "C" int linger_infer_probe_hardware(const char *blacklist_path,
         std::max(1u, std::thread::hardware_concurrency() / 2);
   result.recommended_cpu_threads =
       std::max(1u, result.prime_core_count + result.big_core_count);
+
   const std::string state = probe_state(blacklist_path);
-  const std::string prefix = "PENDING:" + std::to_string(kAbi) + ":";
-  const std::string blacklist_prefix =
-      "BLACKLISTED:" + std::to_string(kAbi) + ":";
+  bool was_pending = false;
+  std::string sentinel_abi;
+  std::string sentinel_device;
   // A pending marker means the previous process died while touching Vulkan.
   // Promote it to a permanent blacklist before loading any Vulkan backend in
   // this process.
-  if (state.rfind(prefix, 0) == 0 || state.rfind(blacklist_prefix, 0) == 0) {
+  if (parse_blocked_sentinel(state, was_pending, sentinel_abi,
+                             sentinel_device)) {
     result.vulkan_available = 0;
     result.vulkan_blacklisted = 1;
-    const std::string device = state.rfind(prefix, 0) == 0
-                                   ? state.substr(prefix.size())
-                                   : state.substr(blacklist_prefix.size());
     write_probe_state(blacklist_path ? blacklist_path : "",
-                      blacklist_prefix + device);
+                      "BLACKLISTED:" + sentinel_abi + ":" + sentinel_device);
   } else {
+    const std::string write_ver = std::to_string(caller_abi);
 #if defined(LINGER_WITH_LLAMA)
-    // Mark the probe before touching the backend. If this process aborts, the
-    // next launch will take the branch above and remain on the CPU path.
-    write_probe_state(blacklist_path ? blacklist_path : "", prefix + "unknown");
+    write_probe_state(blacklist_path ? blacklist_path : "",
+                      "PENDING:" + write_ver + ":unknown");
     ensure_llama_backend();
     std::string device_name;
     const bool vk_available = vulkan_backend_available(device_name);
@@ -367,7 +502,8 @@ extern "C" int linger_infer_probe_hardware(const char *blacklist_path,
       std::strncpy(result.vulkan_device_name, device_name.c_str(),
                    sizeof(result.vulkan_device_name) - 1);
       result.vulkan_available = 1;
-      result.vulkan_driver_version = fingerprint_value(device_name);
+      result.vulkan_driver_version =
+          static_cast<uint32_t>(fingerprint_value(device_name));
     }
 #else
     const char *override_device = std::getenv("LINGER_INFER_VULKAN_DEVICE");
@@ -380,22 +516,19 @@ extern "C" int linger_infer_probe_hardware(const char *blacklist_path,
 #endif
     if (result.vulkan_available) {
       const std::string id = fingerprint(result);
-      // Enumeration completed without a crash, so clear the pending marker.
       write_probe_state(blacklist_path ? blacklist_path : "",
-                        "VERIFIED:" + std::to_string(kAbi) + ":" + id);
+                        "VERIFIED:" + write_ver + ":" + id);
       std::strncpy(result.active_backend, "vulkan",
                    sizeof(result.active_backend) - 1);
     } else if (blacklist_path && *blacklist_path) {
-      // Preserve a verified marker when Vulkan is simply unavailable. A real
-      // crash is represented by a pending marker and handled above.
-      write_probe_state(blacklist_path,
-                        "VERIFIED:" + std::to_string(kAbi) + ":none");
+      write_probe_state(blacklist_path, "VERIFIED:" + write_ver + ":none");
     }
   }
   if (result.vulkan_available && !result.vulkan_blacklisted)
     std::strncpy(result.active_backend, "vulkan",
                  sizeof(result.active_backend) - 1);
-  copy_output(out, result);
+  copy_output_versioned(out, result,
+                        LINGER_INFER_HARDWARE_PROBE_RESULT_V1_MIN_SIZE);
   return 0;
 }
 
@@ -403,12 +536,14 @@ extern "C" int linger_infer_create(const LingerEngineConfig *input,
                                    LingerEngineHandle **out, char *error,
                                    size_t error_cap) {
   if (!out || !input ||
-      !input_ok(input->struct_size, input->abi_version,
-                LINGER_INFER_ENGINE_CONFIG_MIN_SIZE)) {
+      !input_ok_versioned(input->struct_size, input->abi_version,
+                          LINGER_INFER_ENGINE_CONFIG_V1_MIN_SIZE,
+                          LINGER_INFER_ENGINE_CONFIG_V2_MIN_SIZE)) {
     set_error(error, error_cap, "invalid engine config");
     return -1;
   }
-  const auto cfg = copy_input(input);
+  const auto cfg =
+      copy_input_versioned(input, LINGER_INFER_ENGINE_CONFIG_V1_MIN_SIZE);
   auto *handle = new (std::nothrow) LingerEngineHandle;
   if (!handle) {
     set_error(error, error_cap, "out of memory");
@@ -418,6 +553,8 @@ extern "C" int linger_infer_create(const LingerEngineConfig *input,
   handle->cpu_threads = cfg.cpu_threads;
   handle->accelerator = cfg.accelerator;
   handle->kv = cfg.kv_cache_quant;
+  if (cfg.flash_moe_ram_budget_mb)
+    handle->flash_moe_ram_budget_mb = cfg.flash_moe_ram_budget_mb;
   if (cfg.kv_cache_dir)
     handle->kv_dir = cfg.kv_cache_dir;
   if (cfg.blacklist_path)
@@ -437,41 +574,111 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
                                        LingerLoadModelResult *output,
                                        char *error, size_t error_cap) {
   if (!handle || !input ||
-      !input_ok(input->struct_size, input->abi_version,
-                LINGER_INFER_LOAD_MODEL_PARAMS_MIN_SIZE) ||
+      !input_ok_versioned(input->struct_size, input->abi_version,
+                          LINGER_INFER_LOAD_MODEL_PARAMS_V1_MIN_SIZE,
+                          LINGER_INFER_LOAD_MODEL_PARAMS_V2_MIN_SIZE) ||
       !input->primary_path || !*input->primary_path) {
     set_error(error, error_cap, "invalid model parameters");
     return -1;
   }
-  if (output && !output_ok(output)) {
+  if (output &&
+      !output_ok_versioned(output, LINGER_INFER_LOAD_MODEL_RESULT_V1_MIN_SIZE,
+                           LINGER_INFER_LOAD_MODEL_RESULT_V2_MIN_SIZE)) {
     set_error(error, error_cap, "invalid load result");
     return -1;
   }
-  const auto params = copy_input(input);
+  const uint32_t params_abi = input->abi_version;
+  const auto params =
+      copy_input_versioned(input, LINGER_INFER_LOAD_MODEL_PARAMS_V1_MIN_SIZE);
   std::error_code ec;
   if (!fs::is_regular_file(params.primary_path, ec)) {
     set_error(error, error_cap, "model file does not exist");
     return -2;
   }
+  if (params.draft_path && *params.draft_path &&
+      !fs::is_regular_file(params.draft_path, ec)) {
+    set_error(error, error_cap, "draft model file does not exist");
+    return -2;
+  }
+
+  // Resolve v2 flags cleanly (v1 callers default LES/throttle/io_uring ON).
+  const uint32_t effective_ram_budget_mb =
+      params.flash_moe_ram_budget_mb ? params.flash_moe_ram_budget_mb
+                                     : handle->flash_moe_ram_budget_mb;
+  const bool enable_les =
+      params_abi == kAbiV1 ? true : (params.enable_les_prefetch != 0);
+  const bool adaptive_throttle =
+      params_abi == kAbiV1 ? true : (params.adaptive_io_throttle != 0);
+  const bool io_uring_probe =
+      params_abi == kAbiV1 ? true : (params.enable_io_uring_probe != 0);
+  LingerSpeculativeMode requested_spec = params.speculative_mode;
+  if (params_abi == kAbiV1 && params.draft_path && *params.draft_path) {
+    requested_spec = LINGER_SPECULATIVE_DRAFT;
+  }
+
+  // Open optional Flash-Streaming MoE pack when experts_dir contains an LFME
+  // manifest. If experts_dir is null/empty or contains no manifest, seamlessly
+  // fall back to standard single/multi-file GGUF loading.
+  std::shared_ptr<linger::flash_moe::FlashMoeRuntime> next_flash_moe;
+  if (params.experts_dir && *params.experts_dir) {
+    const fs::path ed(params.experts_dir);
+    if (fs::is_regular_file(ed / "experts_manifest.json", ec)) {
+      auto rt = std::make_shared<linger::flash_moe::FlashMoeRuntime>();
+      linger::flash_moe::FlashMoeRuntimeConfig rt_cfg{};
+      rt_cfg.ram_budget_mb = effective_ram_budget_mb;
+      rt_cfg.enable_les_prefetch = enable_les;
+      rt_cfg.enable_io_uring_probe = io_uring_probe;
+      rt_cfg.adaptive_io_throttle = adaptive_throttle;
+      rt_cfg.verify_payload_sha256 = true;
+      std::string moe_err;
+      if (!rt->open(ed, rt_cfg, moe_err)) {
+        set_error(error, error_cap, "flash_moe pack verification failed: " + moe_err);
+        return -6;
+      }
+      next_flash_moe = std::move(rt);
+    }
+  }
+
+  // Open optional Qwen4 20B Engram (--ple) CPU-only lazy UFS offload store.
+  std::shared_ptr<linger::engram::EngramOffloadStore> next_engram;
+  if (params.engram_ple_path && *params.engram_ple_path) {
+    auto store = std::make_shared<linger::engram::EngramOffloadStore>();
+    const uint64_t engram_cap_bytes =
+        std::min<uint64_t>(64ull * 1024ull * 1024ull,
+                           std::max<uint64_t>(4ull * 1024ull * 1024ull,
+                                              static_cast<uint64_t>(effective_ram_budget_mb) *
+                                                  1024ull * 1024ull / 8ull));
+    std::string eng_err;
+    if (!store->open(params.engram_ple_path, engram_cap_bytes,
+                     params.use_mmap != 0, eng_err)) {
+      set_error(error, error_cap, "engram_ple_path load failed: " + eng_err);
+      return -7;
+    }
+    next_engram = std::move(store);
+  }
+
   std::unique_lock generation_lock(handle->generation_mu);
   std::lock_guard lock(handle->state_mu);
   if (handle->destroying) {
     set_error(error, error_cap, "engine is destroying");
     return -3;
   }
+
+  linger::speculative::SpeculativeCapabilities spec_caps{};
+
 #if defined(LINGER_WITH_LLAMA)
   const LingerAccelerator requested_accelerator =
       params.accelerator == LINGER_ACCELERATOR_AUTO ? handle->accelerator
                                                     : params.accelerator;
   const std::string sentinel = probe_state(handle->blacklist_path.c_str());
-  const std::string pending_prefix = "PENDING:" + std::to_string(kAbi) + ":";
-  const std::string blocked_prefix =
-      "BLACKLISTED:" + std::to_string(kAbi) + ":";
-  bool sentinel_blocked = sentinel.rfind(pending_prefix, 0) == 0 ||
-                          sentinel.rfind(blocked_prefix, 0) == 0;
-  if (sentinel_blocked && sentinel.rfind(pending_prefix, 0) == 0) {
+  bool sentinel_pending = false;
+  std::string sentinel_abi;
+  std::string sentinel_dev;
+  const bool sentinel_blocked = parse_blocked_sentinel(
+      sentinel, sentinel_pending, sentinel_abi, sentinel_dev);
+  if (sentinel_blocked && sentinel_pending) {
     write_probe_state(handle->blacklist_path,
-                      blocked_prefix + sentinel.substr(pending_prefix.size()));
+                      "BLACKLISTED:" + sentinel_abi + ":" + sentinel_dev);
   }
   LingerHardwareProbeResult initial_probe{};
   initial_probe.struct_size = sizeof(initial_probe);
@@ -488,6 +695,18 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
   if (handle->mmproj) {
     mtmd_free(handle->mmproj);
     handle->mmproj = nullptr;
+  }
+  if (handle->draft_context) {
+    llama_free(handle->draft_context);
+    handle->draft_context = nullptr;
+  }
+  if (handle->draft_model) {
+    llama_model_free(handle->draft_model);
+    handle->draft_model = nullptr;
+  }
+  if (handle->mtp_context) {
+    llama_free(handle->mtp_context);
+    handle->mtp_context = nullptr;
   }
   if (handle->context) {
     llama_free(handle->context);
@@ -512,11 +731,28 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
   model_params.n_gpu_layers = use_vulkan ? -1 : 0;
   model_params.load_mode =
       params.use_mmap != 0 ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
-  handle->model = llama_model_load_from_file(params.primary_path, model_params);
+  model_params.lazy_mode =
+      (params.engram_ple_path && *params.engram_ple_path)
+          ? LLAMA_LAZY_MODE_ON
+          : LLAMA_LAZY_MODE_AUTO;
+  model_params.load_mtp =
+      (requested_spec == LINGER_SPECULATIVE_AUTO ||
+       requested_spec == LINGER_SPECULATIVE_MTP);
+
+  if (params.engram_ple_path && *params.engram_ple_path &&
+      is_gguf_file(params.engram_ple_path)) {
+    const char *split_paths[2] = {params.primary_path, params.engram_ple_path};
+    handle->model = llama_model_load_from_splits(split_paths, 2, model_params);
+  }
+  if (!handle->model) {
+    handle->model =
+        llama_model_load_from_file(params.primary_path, model_params);
+  }
   if (!handle->model) {
     set_error(error, error_cap, "llama_model_load_from_file failed");
     return -4;
   }
+
   auto context_params = llama_context_default_params();
   context_params.n_ctx = params.max_context_tokens ? params.max_context_tokens
                                                    : handle->max_context;
@@ -530,6 +766,10 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
           : (params.kv_cache_quant == LINGER_KV_Q4_0 ? GGML_TYPE_Q4_0
                                                      : GGML_TYPE_Q8_0);
   context_params.type_v = context_params.type_k;
+  if (use_vulkan && effective_ram_budget_mb > 0) {
+    context_params.moe_cache_size =
+        static_cast<size_t>(effective_ram_budget_mb) * 1024ull * 1024ull;
+  }
   handle->context = llama_init_from_model(handle->model, context_params);
   if (!handle->context) {
     llama_model_free(handle->model);
@@ -537,12 +777,210 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
     set_error(error, error_cap, "llama_init_from_model failed");
     return -5;
   }
+
+  // Probe Qwen4 / NextN native MTP heads.
+  if (model_params.load_mtp && llama_model_n_layer_nextn(handle->model) > 0) {
+    auto mtp_ctx_params = context_params;
+    mtp_ctx_params.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    mtp_ctx_params.ctx_other = handle->context;
+    mtp_ctx_params.n_rs_seq = 0;
+    handle->mtp_context = llama_init_from_model(handle->model, mtp_ctx_params);
+    if (handle->mtp_context) {
+      llama_set_embeddings_nextn(handle->context, true, false);
+      spec_caps.has_mtp_heads = true;
+    }
+  }
+
+  // Load optional external draft model (e.g., DFlash2 Q4_0 or small GGUF).
+  if (params.draft_path && *params.draft_path) {
+    auto draft_mparams = llama_model_default_params();
+    draft_mparams.n_gpu_layers = use_vulkan ? -1 : 0;
+    draft_mparams.load_mode = model_params.load_mode;
+    handle->draft_model =
+        llama_model_load_from_file(params.draft_path, draft_mparams);
+    if (handle->draft_model) {
+      const auto dflash_var = llama_model_dflash_variant(handle->draft_model);
+      spec_caps.is_dflash2_draft =
+          (dflash_var == LLAMA_DFLASH_VARIANT_DFLASH2 ||
+           dflash_var == LLAMA_DFLASH_VARIANT_DFLASH);
+      auto draft_cparams = context_params;
+      draft_cparams.ctx_other =
+          spec_caps.is_dflash2_draft ? handle->context : nullptr;
+      draft_cparams.moe_cache_size = 0;
+      handle->draft_context =
+          llama_init_from_model(handle->draft_model, draft_cparams);
+      if (handle->draft_context) {
+        spec_caps.has_draft_model = true;
+      } else {
+        llama_model_free(handle->draft_model);
+        handle->draft_model = nullptr;
+        spec_caps.is_dflash2_draft = false;
+      }
+    }
+  }
+
   handle->backend = use_vulkan ? "vulkan" : "kleidiai-cpu";
 #else
+  spec_caps.has_mtp_heads = gguf_has_mtp_metadata(params.primary_path);
+  spec_caps.has_draft_model = (params.draft_path && *params.draft_path);
+  if (spec_caps.has_draft_model) {
+    const std::string dp(params.draft_path);
+    spec_caps.is_dflash2_draft =
+        dp.find("dflash") != std::string::npos ||
+        dp.find("DFlash") != std::string::npos;
+  }
   handle->backend = "host-mock";
 #endif
+
+  handle->flash_moe = std::move(next_flash_moe);
+  handle->engram_store = std::move(next_engram);
+  handle->flash_moe_ram_budget_mb = effective_ram_budget_mb;
+  handle->adaptive_io_throttle = adaptive_throttle;
+  handle->enable_les_prefetch = enable_les;
+  handle->enable_io_uring_probe = io_uring_probe;
+  handle->speculative_mode = requested_spec;
+  handle->spec_decoder.configure(requested_spec, spec_caps, 4);
+
+#if defined(LINGER_WITH_LLAMA)
+  // Attach real llama.cpp draft/MTP provider when corresponding context is ready.
+  if (handle->spec_decoder.active_mode() == LINGER_SPECULATIVE_MTP &&
+      handle->mtp_context && handle->context && handle->model) {
+    llama_context *tgt_ctx = handle->context;
+    llama_context *mtp_ctx = handle->mtp_context;
+    llama_model *tgt_model = handle->model;
+    const int32_t n_embd_nextn = llama_model_n_embd_nextn(tgt_model);
+    const int32_t n_mtp_heads = std::max<int32_t>(1, llama_model_n_layer_nextn(tgt_model));
+    handle->spec_decoder.set_draft_provider(
+        [tgt_ctx, mtp_ctx, n_embd_nextn, n_mtp_heads](
+            const std::vector<int32_t> &history,
+            std::size_t max_draft) -> std::vector<int32_t> {
+          if (history.empty() || n_embd_nextn <= 0 || max_draft == 0)
+            return {};
+          const float *hidden = llama_get_embeddings_nextn_ith(tgt_ctx, -1);
+          if (!hidden)
+            return {};
+          std::vector<int32_t> drafted;
+          const std::size_t steps =
+              std::min<std::size_t>(max_draft, static_cast<std::size_t>(n_mtp_heads));
+          llama_sampler *greedy = llama_sampler_init_greedy();
+          if (!greedy)
+            return {};
+          llama_token cur_tok = static_cast<llama_token>(history.back());
+          const llama_pos base_pos =
+              static_cast<llama_pos>(history.size() > 0 ? history.size() - 1 : 0);
+          std::vector<float> cur_state(hidden, hidden + n_embd_nextn);
+          for (std::size_t s = 0; s < steps; ++s) {
+            llama_set_nextn_layer_offset(mtp_ctx, static_cast<int32_t>(s));
+            llama_batch_ext *b = llama_batch_ext_init(mtp_ctx);
+            if (!b)
+              break;
+            const int32_t idx = llama_batch_ext_add_token(b, 0, cur_tok);
+            const llama_pos pos = base_pos + static_cast<llama_pos>(s);
+            const llama_embd embd{cur_state.data(), 1,
+                                  static_cast<size_t>(n_embd_nextn)};
+            const bool ok =
+                idx >= 0 && llama_batch_ext_set_pos(b, idx, &pos) &&
+                llama_batch_ext_set_embd_state(b, idx, embd) &&
+                llama_batch_ext_set_output_logits(b, idx, true);
+            const int rc =
+                ok ? llama_process(mtp_ctx, LLAMA_PROCESS_TYPE_DECODE, b) : -1;
+            llama_batch_ext_free(b);
+            if (rc != 0)
+              break;
+            cur_tok = llama_sampler_sample(greedy, mtp_ctx, -1);
+            drafted.push_back(static_cast<int32_t>(cur_tok));
+            const float *next_h = llama_get_embeddings_nextn_ith(mtp_ctx, -1);
+            if (!next_h)
+              break;
+            cur_state.assign(next_h, next_h + n_embd_nextn);
+          }
+          llama_sampler_free(greedy);
+          return drafted;
+        });
+  } else if ((handle->spec_decoder.active_mode() == LINGER_SPECULATIVE_DRAFT ||
+              handle->spec_decoder.active_mode() == LINGER_SPECULATIVE_DFLASH2) &&
+             handle->draft_context && handle->draft_model && handle->model) {
+    const int32_t tgt_vocab =
+        llama_vocab_n_tokens(llama_model_get_vocab(handle->model));
+    const int32_t dft_vocab =
+        llama_vocab_n_tokens(llama_model_get_vocab(handle->draft_model));
+    if (tgt_vocab == dft_vocab && tgt_vocab > 0) {
+      llama_context *dft_ctx = handle->draft_context;
+      auto cached_kv = std::make_shared<std::vector<int32_t>>();
+      handle->spec_decoder.set_draft_provider(
+          [dft_ctx, cached_kv](const std::vector<int32_t> &history,
+                               std::size_t max_draft) -> std::vector<int32_t> {
+            if (history.empty() || max_draft == 0)
+              return {};
+            std::size_t common = 0;
+            while (common < cached_kv->size() && common < history.size() &&
+                   (*cached_kv)[common] == history[common]) {
+              ++common;
+            }
+            if (common < cached_kv->size()) {
+              llama_memory_seq_rm(llama_get_memory(dft_ctx), 0,
+                                  static_cast<llama_pos>(common), -1);
+              cached_kv->resize(common);
+            }
+            if (common < history.size()) {
+              llama_batch_ext *b = llama_batch_ext_init(dft_ctx);
+              if (!b)
+                return {};
+              bool ok = true;
+              for (std::size_t i = common; i < history.size(); ++i) {
+                const int32_t idx = llama_batch_ext_add_token(
+                    b, 0, static_cast<llama_token>(history[i]));
+                const llama_pos pos = static_cast<llama_pos>(i);
+                ok = idx >= 0 && llama_batch_ext_set_pos(b, idx, &pos) &&
+                     llama_batch_ext_set_output_logits(
+                         b, idx, i + 1 == history.size());
+                if (!ok)
+                  break;
+              }
+              const int rc =
+                  ok ? llama_process(dft_ctx, LLAMA_PROCESS_TYPE_DECODE, b) : -1;
+              llama_batch_ext_free(b);
+              if (rc != 0)
+                return {};
+              cached_kv->assign(history.begin(), history.end());
+            }
+            std::vector<int32_t> drafted;
+            llama_sampler *greedy = llama_sampler_init_greedy();
+            if (!greedy)
+              return {};
+            llama_token next_tok = llama_sampler_sample(greedy, dft_ctx, -1);
+            drafted.push_back(static_cast<int32_t>(next_tok));
+            for (std::size_t s = 1; s < max_draft; ++s) {
+              llama_batch_ext *b = llama_batch_ext_init(dft_ctx);
+              if (!b)
+                break;
+              const int32_t idx = llama_batch_ext_add_token(b, 0, next_tok);
+              const llama_pos pos = static_cast<llama_pos>(cached_kv->size());
+              const bool ok = idx >= 0 &&
+                              llama_batch_ext_set_pos(b, idx, &pos) &&
+                              llama_batch_ext_set_output_logits(b, idx, true);
+              const int rc =
+                  ok ? llama_process(dft_ctx, LLAMA_PROCESS_TYPE_DECODE, b) : -1;
+              llama_batch_ext_free(b);
+              if (rc != 0)
+                break;
+              cached_kv->push_back(static_cast<int32_t>(next_tok));
+              next_tok = llama_sampler_sample(greedy, dft_ctx, -1);
+              drafted.push_back(static_cast<int32_t>(next_tok));
+            }
+            llama_sampler_free(greedy);
+            return drafted;
+          });
+    }
+  }
+#endif
+
   handle->model_path = params.primary_path;
   handle->mmproj_path = params.mmproj_path ? params.mmproj_path : "";
+  handle->engram_ple_path =
+      params.engram_ple_path ? params.engram_ple_path : "";
+  handle->draft_path = params.draft_path ? params.draft_path : "";
+  handle->experts_dir = params.experts_dir ? params.experts_dir : "";
   handle->kv_dir = params.kv_cache_dir ? params.kv_cache_dir : handle->kv_dir;
   handle->max_context = params.max_context_tokens ? params.max_context_tokens
                                                   : handle->max_context;
@@ -553,16 +991,18 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
       params.vision_resolution ? params.vision_resolution : 512;
   handle->loaded = true;
   handle->vision_loaded = false;
-  if (output && output_ok(output)) {
+
+  if (output) {
     LingerLoadModelResult result{};
     result.struct_size = sizeof(result);
-    result.abi_version = kAbi;
+    result.abi_version = output->abi_version;
     result.loaded = 1;
     result.context_tokens = handle->max_context;
     result.cpu_threads = handle->cpu_threads;
     std::strncpy(result.backend, handle->backend.c_str(),
                  sizeof(result.backend) - 1);
-    copy_output(output, result);
+    copy_output_versioned(output, result,
+                          LINGER_INFER_LOAD_MODEL_RESULT_V1_MIN_SIZE);
   }
   return 0;
 }
@@ -634,6 +1074,34 @@ static int decode_one(llama_context *context, llama_token token,
   }
   return 0;
 }
+
+static int decode_verify_batch(llama_context *context,
+                               const std::vector<llama_token> &seq_tokens,
+                               llama_pos start_pos,
+                               const std::atomic<bool> &destroying,
+                               const std::atomic<uint64_t> &active,
+                               const std::atomic<uint64_t> &cancelled) {
+  llama_batch_ext *batch = llama_batch_ext_init(context);
+  if (batch == nullptr)
+    return -1;
+  bool configured = true;
+  for (size_t idx = 0; idx < seq_tokens.size(); ++idx) {
+    const int32_t b_idx = llama_batch_ext_add_token(batch, 0, seq_tokens[idx]);
+    const llama_pos pos = start_pos + static_cast<llama_pos>(idx);
+    configured = b_idx >= 0 && llama_batch_ext_set_pos(batch, b_idx, &pos) &&
+                 llama_batch_ext_set_output_logits(batch, b_idx, true);
+    if (!configured)
+      break;
+  }
+  const int result =
+      configured ? llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch)
+                 : -1;
+  llama_batch_ext_free(batch);
+  if (result != 0 || generation_cancelled(destroying, active, cancelled)) {
+    return result == 0 ? 2 : result;
+  }
+  return 0;
+}
 #endif
 
 extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
@@ -642,33 +1110,45 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
                                           LingerInferenceMetrics *metrics,
                                           char *error, size_t error_cap) {
   if (!handle || !input ||
-      !input_ok(input->struct_size, input->abi_version,
-                LINGER_INFER_GENERATE_REQUEST_MIN_SIZE)) {
+      !input_ok_versioned(input->struct_size, input->abi_version,
+                          LINGER_INFER_GENERATE_REQUEST_V1_MIN_SIZE,
+                          LINGER_INFER_GENERATE_REQUEST_V2_MIN_SIZE)) {
     set_error(error, error_cap, "invalid generation request");
     return -1;
   }
   if (callbacks.struct_size &&
-      !input_ok(callbacks.struct_size, callbacks.abi_version,
-                LINGER_INFER_CALLBACKS_MIN_SIZE)) {
+      !input_ok_versioned(callbacks.struct_size, callbacks.abi_version,
+                          LINGER_INFER_CALLBACKS_V1_MIN_SIZE,
+                          LINGER_INFER_CALLBACKS_V2_MIN_SIZE)) {
     set_error(error, error_cap, "invalid generation callbacks");
     return -1;
   }
-  if (metrics && !output_ok(metrics)) {
+  if (metrics &&
+      !output_ok_versioned(metrics, LINGER_INFER_METRICS_V1_MIN_SIZE,
+                           LINGER_INFER_METRICS_V2_MIN_SIZE)) {
     set_error(error, error_cap, "invalid inference metrics");
     return -1;
   }
-  const auto safe_callbacks = callbacks.struct_size ? copy_input(&callbacks)
-                                                    : LingerGenerateCallbacks{};
-  const auto request = copy_input(input);
+  const uint32_t cb_abi =
+      callbacks.struct_size ? callbacks.abi_version : kAbiV2;
+  const auto safe_callbacks =
+      callbacks.struct_size
+          ? copy_input_versioned(&callbacks, LINGER_INFER_CALLBACKS_V1_MIN_SIZE)
+          : LingerGenerateCallbacks{};
+  const auto request = copy_input_versioned(
+      input, LINGER_INFER_GENERATE_REQUEST_V1_MIN_SIZE);
   if (request.image_count && !request.images) {
     set_error(error, error_cap, "image_count is nonzero but images is null");
     return -1;
   }
+
   std::unique_lock generation_lock(handle->generation_mu);
   const uint64_t seq = request.request_seq
                            ? request.request_seq
                            : (handle->active_request_seq.load() + 1);
   bool pre_cancelled = false;
+  std::shared_ptr<linger::flash_moe::FlashMoeRuntime> active_flash_moe;
+  std::shared_ptr<linger::engram::EngramOffloadStore> active_engram;
   {
     std::unique_lock state_lock(handle->state_mu);
     if (handle->destroying || !handle->loaded) {
@@ -679,11 +1159,15 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
     handle->active_request_seq.store(seq);
     pre_cancelled = handle->pending_cancels.erase(seq) != 0;
     handle->cancelled_request_seq.store(pre_cancelled ? seq : 0);
+    active_flash_moe = handle->flash_moe;
+    active_engram = handle->engram_store;
   }
+
   auto finish = [&] {
     std::unique_lock lock(handle->state_mu);
     handle->active_request_seq.store(0);
     if (handle->pending_trim_level) {
+      const uint32_t level = handle->pending_trim_level;
       handle->vision_loaded = false;
 #if defined(LINGER_WITH_LLAMA)
       if (handle->mmproj) {
@@ -692,38 +1176,101 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
       }
 #endif
       handle->pending_trim_level = 0;
+      auto fm = handle->flash_moe;
+      auto eng = handle->engram_store;
+      lock.unlock();
+      if (fm)
+        fm->handle_android_trim(static_cast<int32_t>(level));
+      if (eng && level >= 15)
+        eng->evict_all_resident();
+      lock.lock();
     }
     if (--handle->active_calls == 0)
       handle->idle_cv.notify_all();
   };
+
   if (pre_cancelled) {
     finish();
     set_error(error, error_cap, "generation cancelled");
     return -11;
   }
+
   std::string prompt = request.formatted_prompt ? request.formatted_prompt : "";
-  if (prompt.empty())
+  if (prompt.empty()) {
     for (size_t i = 0; i < request.message_count; ++i) {
       if (request.message_contents && request.message_contents[i]) {
         prompt += request.message_contents[i];
         prompt.push_back('\n');
       }
     }
+  }
   const std::string family =
       request.model_family_hint ? request.model_family_hint : "";
-  const bool spark = family.find("spark2_5") != std::string::npos ||
-                     family.find("Spark-X2.6-4B") != std::string::npos;
-  const bool qwen = family.find("Qwen4") != std::string::npos ||
-                    family.find("qwen4") != std::string::npos;
-  float temperature = request.temperature;
-  if (qwen && temperature <= 0.0f)
-    temperature = request.thinking_effort == LINGER_THINKING_LOW ? 0.4f : 0.6f;
-  if (temperature <= 0.0f)
-    temperature = 0.6f;
-  if (spark && request.thinking_effort == LINGER_THINKING_NONE)
-    prompt = "<|enable_thinking|>false\n" + prompt;
-  const auto started = std::chrono::steady_clock::now();
+  [[maybe_unused]] const float temperature =
+      linger::internal::resolve_effective_temperature(
+          family, request.thinking_effort, request.temperature);
+  prompt = linger::internal::apply_model_prompt_guards(
+      family, request.thinking_effort, prompt);
+
+  handle->spec_decoder.reset_stats();
+  if (active_flash_moe && active_flash_moe->scheduler()) {
+    active_flash_moe->scheduler()->reset_metrics();
+  }
+
   uint32_t prompt_tokens = 0, generated_tokens = 0;
+  uint32_t peak_rss = rss_mb();
+  uint32_t peak_pss = pss_mb();
+
+  auto build_backend_detail = [&]() -> std::string {
+    std::string detail;
+    {
+      std::lock_guard backend_lock(handle->state_mu);
+      detail = handle->backend;
+    }
+    if (active_flash_moe && active_flash_moe->is_active()) {
+      detail += "+" + active_flash_moe->backend_detail();
+    }
+    if (handle->spec_decoder.active_mode() != LINGER_SPECULATIVE_NONE) {
+      detail += "+spec:";
+      detail += linger::speculative::speculative_mode_name(
+          handle->spec_decoder.active_mode());
+    }
+    return detail;
+  };
+
+  auto emit_hud = [&](LingerHudPhase phase, uint64_t ttft_ms,
+                      float prefill_tps, float decode_tps,
+                      uint32_t ctx_cap) {
+    if (!safe_callbacks.on_hud_sample)
+      return;
+    LingerHudSample sample{};
+    sample.struct_size =
+        cb_abi == kAbiV1 ? LINGER_INFER_HUD_SAMPLE_V1_MIN_SIZE : sizeof(sample);
+    sample.abi_version = cb_abi;
+    sample.phase = phase;
+    sample.ttft_ms = ttft_ms;
+    sample.prefill_tok_per_sec = prefill_tps;
+    sample.decode_tok_per_sec = decode_tps;
+    sample.prompt_tokens = prompt_tokens;
+    sample.generated_tokens = generated_tokens;
+    sample.context_capacity_tokens = ctx_cap;
+    const uint32_t cur_rss = rss_mb();
+    peak_rss = std::max(peak_rss, cur_rss);
+    peak_pss = std::max(peak_pss, pss_mb());
+    sample.rss_mb = cur_rss;
+    const std::string detail = build_backend_detail();
+    std::strncpy(sample.active_backend_detail, detail.c_str(),
+                 sizeof(sample.active_backend_detail) - 1);
+    if (active_flash_moe) {
+      const auto les = active_flash_moe->les_metrics();
+      sample.flash_moe_cache_hit_rate = les.cache_hit_rate;
+      sample.io_stall_ms = static_cast<float>(les.io_stall_ms);
+      sample.resident_experts_mb = active_flash_moe->resident_experts_mb();
+    }
+    sample.spec_accept_rate = handle->spec_decoder.accept_rate();
+    safe_callbacks.on_hud_sample(&sample, safe_callbacks.user_data);
+  };
+
 #if defined(LINGER_WITH_LLAMA)
   llama_context *context = nullptr;
   llama_model *model = nullptr;
@@ -948,6 +1495,7 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
                             llama_sampler_init_top_p(request.top_p, 1));
   llama_sampler_chain_add(sampler, llama_sampler_init_temp(temperature));
   llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
   linger::internal::ThinkStreamFilter filter(
       [&](std::string_view chunk, bool thought) {
         if (thought) {
@@ -962,49 +1510,105 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
   const uint32_t generation_limit =
       request.max_tokens ? request.max_tokens : 128;
   const uint64_t decode_start = static_cast<uint64_t>(llama_time_us());
+
+  std::vector<int32_t> history;
+  history.reserve(tokens.size() + generation_limit);
+  for (llama_token t : tokens)
+    history.push_back(static_cast<int32_t>(t));
+
+  const bool use_speculative =
+      handle->spec_decoder.active_mode() != LINGER_SPECULATIVE_NONE;
   llama_token previous = llama_sampler_sample(sampler, context, -1);
-  for (uint32_t i = 0; i < generation_limit; ++i) {
-    if (handle->destroying || handle->cancelled_request_seq.load() == seq ||
-        llama_vocab_is_eog(vocab, previous)) {
-      break;
-    }
+
+  auto emit_token = [&](llama_token tok) {
     char piece[512];
     const int32_t piece_size =
-        llama_token_to_piece(vocab, previous, piece, sizeof(piece), 0, true);
+        llama_token_to_piece(vocab, tok, piece, sizeof(piece), 0, true);
     if (piece_size > 0) {
       utf8.feed(std::string_view(piece, static_cast<size_t>(piece_size)));
     }
     ++generated_tokens;
-    if (safe_callbacks.on_hud_sample && (i % 8 == 0)) {
-      LingerHudSample sample{};
-      sample.struct_size = sizeof(sample);
-      sample.abi_version = kAbi;
-      sample.phase = LINGER_HUD_DECODE;
-      sample.ttft_ms =
-          (static_cast<uint64_t>(llama_time_us()) - prefill_start) / 1000;
-      sample.prompt_tokens = prompt_tokens;
-      sample.generated_tokens = generated_tokens;
-      sample.context_capacity_tokens = context_capacity;
-      sample.rss_mb = rss_mb();
-      std::string sample_backend;
-      {
-        std::lock_guard backend_lock(handle->state_mu);
-        sample_backend = handle->backend;
+    history.push_back(static_cast<int32_t>(tok));
+  };
+
+  while (generated_tokens < generation_limit) {
+    if (handle->destroying || handle->cancelled_request_seq.load() == seq ||
+        llama_vocab_is_eog(vocab, previous)) {
+      break;
+    }
+    emit_token(previous);
+    if (generated_tokens % 8 == 1) {
+      const uint64_t now_us = static_cast<uint64_t>(llama_time_us());
+      const uint64_t dec_us = now_us > decode_start ? (now_us - decode_start) : 1;
+      emit_hud(LINGER_HUD_DECODE, ttft / 1000,
+               ttft ? static_cast<float>(prompt_tokens) * 1000000.0f / ttft : 0.0f,
+               static_cast<float>(generated_tokens) * 1000000.0f / dec_us,
+               context_capacity);
+    }
+    if (generated_tokens >= generation_limit)
+      break;
+
+    const size_t remaining = generation_limit - generated_tokens;
+    std::vector<int32_t> draft_ids;
+    if (use_speculative && remaining > 1) {
+      draft_ids = handle->spec_decoder.draft_candidates(history, remaining);
+    }
+
+    if (!draft_ids.empty()) {
+      std::vector<llama_token> verify_seq;
+      verify_seq.reserve(draft_ids.size() + 1);
+      verify_seq.push_back(previous);
+      for (int32_t d : draft_ids)
+        verify_seq.push_back(static_cast<llama_token>(d));
+
+      if (decode_verify_batch(context, verify_seq, next_position,
+                              handle->destroying, handle->active_request_seq,
+                              handle->cancelled_request_seq) != 0) {
+        break;
       }
-      std::strncpy(sample.active_backend_detail, sample_backend.c_str(),
-                   sizeof(sample.active_backend_detail) - 1);
-      safe_callbacks.on_hud_sample(&sample, safe_callbacks.user_data);
+
+      std::vector<int32_t> target_picks;
+      target_picks.reserve(verify_seq.size());
+      for (size_t k = 0; k < verify_seq.size(); ++k) {
+        target_picks.push_back(static_cast<int32_t>(
+            llama_sampler_sample(sampler, context, static_cast<int32_t>(k))));
+      }
+      const auto ver =
+          handle->spec_decoder.verify_greedy_tokens(draft_ids, target_picks);
+
+      // Roll back KV entries for rejected draft tokens (if any) so target state
+      // remains strictly lossless.
+      const llama_pos valid_end =
+          next_position + 1 + static_cast<llama_pos>(ver.accepted_count);
+      if (ver.accepted_count < draft_ids.size()) {
+        llama_memory_seq_rm(llama_get_memory(context), 0, valid_end, -1);
+      }
+      next_position = valid_end;
+
+      // Emit accepted draft tokens, then make the bonus/corrected token `previous`.
+      bool hit_eog = false;
+      for (size_t a = 0; a < ver.accepted_count && generated_tokens < generation_limit;
+           ++a) {
+        const llama_token accepted_tok =
+            static_cast<llama_token>(ver.committed_tokens[a]);
+        if (llama_vocab_is_eog(vocab, accepted_tok)) {
+          hit_eog = true;
+          break;
+        }
+        emit_token(accepted_tok);
+      }
+      if (hit_eog || ver.committed_tokens.empty())
+        break;
+      previous = static_cast<llama_token>(ver.committed_tokens.back());
+    } else {
+      if (decode_one(context, previous, next_position, handle->destroying,
+                     handle->active_request_seq,
+                     handle->cancelled_request_seq) != 0) {
+        break;
+      }
+      ++next_position;
+      previous = llama_sampler_sample(sampler, context, -1);
     }
-    if (generated_tokens >= generation_limit) {
-      break;
-    }
-    if (decode_one(context, previous, next_position, handle->destroying,
-                   handle->active_request_seq,
-                   handle->cancelled_request_seq) != 0) {
-      break;
-    }
-    ++next_position;
-    previous = llama_sampler_sample(sampler, context, -1);
   }
   utf8.finish();
   filter.finish();
@@ -1017,40 +1621,43 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
     set_error(error, error_cap, "model file does not exist");
     return -3;
   }
-  const uint64_t ttft = 0;
   prompt_tokens = static_cast<uint32_t>(
       std::count(prompt.begin(), prompt.end(), ' ') + (!prompt.empty()));
-  const uint64_t decode_us = 1;
   if (!prompt.empty() && safe_callbacks.on_text_chunk)
     safe_callbacks.on_text_chunk(prompt.data(), prompt.size(),
                                  safe_callbacks.user_data);
 #endif
-  if (metrics && output_ok(metrics)) {
+
+  peak_rss = std::max(peak_rss, rss_mb());
+  peak_pss = std::max(peak_pss, pss_mb());
+
+#if defined(LINGER_WITH_LLAMA)
+  const uint64_t ttft_ms = ttft / 1000;
+  const float prefill_tps =
+      ttft_ms ? static_cast<float>(prompt_tokens) * 1000.0f /
+                    static_cast<float>(ttft_ms)
+              : 0.0f;
+  const float decode_tps =
+      decode_us ? static_cast<float>(generated_tokens) * 1000000.0f /
+                      static_cast<float>(decode_us)
+                : 0.0f;
+#else
+  const uint64_t ttft_ms = 0;
+  const float prefill_tps = 0.0f;
+  const float decode_tps = 0.0f;
+#endif
+
+  if (metrics) {
     LingerInferenceMetrics result{};
     result.struct_size = sizeof(result);
-    result.abi_version = kAbi;
-    result.ttft_ms =
-#if defined(LINGER_WITH_LLAMA)
-        ttft / 1000;
-#else
-        0;
-#endif
-    result.prefill_tok_per_sec =
-        result.ttft_ms
-            ? static_cast<float>(prompt_tokens) * 1000.0f / result.ttft_ms
-            : 0.0f;
-    result.decode_tok_per_sec =
-#if defined(LINGER_WITH_LLAMA)
-        decode_us
-            ? static_cast<float>(generated_tokens) * 1000000.0f / decode_us
-            : 0.0f;
-#else
-        0.0f;
-#endif
+    result.abi_version = metrics->abi_version;
+    result.ttft_ms = ttft_ms;
+    result.prefill_tok_per_sec = prefill_tps;
+    result.decode_tok_per_sec = decode_tps;
     result.prompt_tokens = prompt_tokens;
     result.generated_tokens = generated_tokens;
-    result.peak_rss_mb = rss_mb();
-    result.peak_pss_mb = result.peak_rss_mb;
+    result.peak_rss_mb = peak_rss;
+    result.peak_pss_mb = peak_pss;
     std::string backend;
     {
       std::lock_guard lock(handle->state_mu);
@@ -1059,38 +1666,23 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
     std::strncpy(result.active_backend, backend.c_str(),
                  sizeof(result.active_backend) - 1);
     result.thermal_status = 0;
-    copy_output(metrics, result);
-  }
-  if (safe_callbacks.on_hud_sample) {
-    LingerHudSample hud{};
-    hud.struct_size = sizeof(hud);
-    hud.abi_version = kAbi;
-    hud.phase = LINGER_HUD_COMPLETE;
-    hud.ttft_ms =
-#if defined(LINGER_WITH_LLAMA)
-        ttft / 1000;
-#else
-        0;
-#endif
-    hud.prefill_tok_per_sec =
-        hud.ttft_ms ? static_cast<float>(prompt_tokens) * 1000.0f / hud.ttft_ms
-                    : 0.0f;
-    hud.decode_tok_per_sec = decode_us ? static_cast<float>(generated_tokens) *
-                                             1000000.0f / decode_us
-                                       : 0.0f;
-    hud.prompt_tokens = prompt_tokens;
-    hud.generated_tokens = generated_tokens;
-    hud.context_capacity_tokens = handle->max_context;
-    hud.rss_mb = rss_mb();
-    std::string hud_backend;
-    {
-      std::lock_guard backend_lock(handle->state_mu);
-      hud_backend = handle->backend;
+    result.ppl_kl_check = 0.0f;
+    if (active_flash_moe) {
+      const auto les = active_flash_moe->les_metrics();
+      result.flash_moe_cache_hit_rate = les.cache_hit_rate;
+      result.io_stall_ms = static_cast<float>(les.io_stall_ms);
+      result.resident_experts_mb = active_flash_moe->resident_experts_mb();
     }
-    std::strncpy(hud.active_backend_detail, hud_backend.c_str(),
-                 sizeof(hud.active_backend_detail) - 1);
-    safe_callbacks.on_hud_sample(&hud, safe_callbacks.user_data);
+    result.spec_accept_rate = handle->spec_decoder.accept_rate();
+    result.last_park_elapsed_ms =
+        handle->last_park_elapsed_ms.load(std::memory_order_relaxed);
+    result.last_park_freed_mb =
+        handle->last_park_freed_mb.load(std::memory_order_relaxed);
+    copy_output_versioned(metrics, result, LINGER_INFER_METRICS_V1_MIN_SIZE);
   }
+
+  emit_hud(LINGER_HUD_COMPLETE, ttft_ms, prefill_tps, decode_tps,
+           handle->max_context);
   finish();
   return 0;
 }
@@ -1117,6 +1709,7 @@ extern "C" int linger_infer_cancel(LingerEngineHandle *handle,
   handle->pending_cancels.insert(request_seq);
   return 0;
 }
+
 extern "C" int linger_infer_set_vision_resolution(LingerEngineHandle *handle,
                                                   int32_t edge) {
   if (!handle || (edge != 256 && edge != 512 && edge != 1024))
@@ -1125,25 +1718,118 @@ extern "C" int linger_infer_set_vision_resolution(LingerEngineHandle *handle,
   handle->vision_resolution = static_cast<uint32_t>(edge);
   return 0;
 }
+
+extern "C" int linger_infer_park_expert_memory_ex(
+    LingerEngineHandle *handle, uint32_t target_free_mb,
+    LingerParkMemoryResult *out, char *err_buf, size_t err_cap) {
+  if (!handle) {
+    set_error(err_buf, err_cap, "invalid engine handle");
+    return -1;
+  }
+  if (out &&
+      (out->abi_version != kAbiV2 ||
+       out->struct_size < LINGER_INFER_PARK_MEMORY_RESULT_V2_MIN_SIZE)) {
+    set_error(err_buf, err_cap, "invalid park memory result struct");
+    return -1;
+  }
+
+  std::shared_ptr<linger::flash_moe::FlashMoeRuntime> fm;
+  std::shared_ptr<linger::engram::EngramOffloadStore> eng;
+  {
+    std::lock_guard lock(handle->state_mu);
+    if (handle->destroying) {
+      set_error(err_buf, err_cap, "engine is destroying");
+      return -2;
+    }
+    fm = handle->flash_moe;
+    eng = handle->engram_store;
+  }
+
+  const auto started = std::chrono::steady_clock::now();
+  linger::flash_moe::ParkMemoryStats stats{};
+  if (fm) {
+    stats = fm->park_memory(target_free_mb);
+  }
+  uint64_t eng_freed_bytes = 0;
+  if (eng) {
+    eng_freed_bytes = eng->evict_all_resident();
+  }
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - started);
+
+  const uint64_t total_freed_bytes = stats.freed_bytes + eng_freed_bytes;
+  const uint32_t total_freed_mb =
+      total_freed_bytes == 0
+          ? 0u
+          : static_cast<uint32_t>((total_freed_bytes + (1024ull * 1024ull) - 1) /
+                                  (1024ull * 1024ull));
+  const uint64_t elapsed_ms =
+      std::max<uint64_t>(stats.elapsed_ms, static_cast<uint64_t>(elapsed.count()));
+
+  handle->last_park_elapsed_ms.store(elapsed_ms, std::memory_order_relaxed);
+  handle->last_park_freed_mb.store(total_freed_mb, std::memory_order_relaxed);
+
+  if (out) {
+    LingerParkMemoryResult res{};
+    res.struct_size = sizeof(res);
+    res.abi_version = kAbiV2;
+    res.freed_mb = total_freed_mb;
+    res.remaining_resident_mb = stats.remaining_resident_mb;
+    res.elapsed_ms = elapsed_ms;
+    res.evicted_slabs = stats.evicted_slabs;
+    res.deferred_pinned_slabs = stats.deferred_pinned_slabs;
+    copy_output_versioned(out, res, LINGER_INFER_PARK_MEMORY_RESULT_V2_MIN_SIZE);
+  }
+  return 0;
+}
+
+extern "C" int linger_infer_park_expert_memory(LingerEngineHandle *handle,
+                                               uint32_t target_free_mb) {
+  return linger_infer_park_expert_memory_ex(handle, target_free_mb, nullptr,
+                                            nullptr, 0);
+}
+
 extern "C" int linger_infer_trim_memory(LingerEngineHandle *handle,
                                         int32_t level) {
   if (!handle)
     return -1;
-  std::lock_guard lock(handle->state_mu);
-  if (handle->active_calls)
-    handle->pending_trim_level =
-        std::max(handle->pending_trim_level, static_cast<uint32_t>(level));
-  else {
-    handle->vision_loaded = false;
+  std::shared_ptr<linger::flash_moe::FlashMoeRuntime> fm;
+  std::shared_ptr<linger::engram::EngramOffloadStore> eng;
+  bool active = false;
+  {
+    std::lock_guard lock(handle->state_mu);
+    fm = handle->flash_moe;
+    eng = handle->engram_store;
+    if (handle->active_calls) {
+      active = true;
+      handle->pending_trim_level =
+          std::max(handle->pending_trim_level, static_cast<uint32_t>(level));
+    } else {
+      handle->vision_loaded = false;
 #if defined(LINGER_WITH_LLAMA)
-    if (handle->mmproj) {
-      mtmd_free(handle->mmproj);
-      handle->mmproj = nullptr;
-    }
+      if (handle->mmproj) {
+        mtmd_free(handle->mmproj);
+        handle->mmproj = nullptr;
+      }
 #endif
+    }
+  }
+
+  // Park cold unpinned expert slabs immediately even during active generation
+  // so Android LMK pressure gets millisecond RSS relief.
+  if (fm && level > 0) {
+    const auto stats = fm->handle_android_trim(level);
+    handle->last_park_elapsed_ms.store(stats.elapsed_ms,
+                                       std::memory_order_relaxed);
+    handle->last_park_freed_mb.store(stats.freed_mb,
+                                     std::memory_order_relaxed);
+  }
+  if (eng && level >= 15 && !active) {
+    eng->evict_all_resident();
   }
   return 0;
 }
+
 extern "C" void linger_infer_unload(LingerEngineHandle *handle) {
   if (!handle)
     return;
@@ -1151,10 +1837,24 @@ extern "C" void linger_infer_unload(LingerEngineHandle *handle) {
   std::lock_guard lock(handle->state_mu);
   handle->loaded = false;
   handle->vision_loaded = false;
+  handle->flash_moe.reset();
+  handle->engram_store.reset();
 #if defined(LINGER_WITH_LLAMA)
   if (handle->mmproj) {
     mtmd_free(handle->mmproj);
     handle->mmproj = nullptr;
+  }
+  if (handle->draft_context) {
+    llama_free(handle->draft_context);
+    handle->draft_context = nullptr;
+  }
+  if (handle->draft_model) {
+    llama_model_free(handle->draft_model);
+    handle->draft_model = nullptr;
+  }
+  if (handle->mtp_context) {
+    llama_free(handle->mtp_context);
+    handle->mtp_context = nullptr;
   }
   if (handle->context) {
     llama_free(handle->context);
@@ -1167,7 +1867,11 @@ extern "C" void linger_infer_unload(LingerEngineHandle *handle) {
 #endif
   handle->model_path.clear();
   handle->mmproj_path.clear();
+  handle->engram_ple_path.clear();
+  handle->draft_path.clear();
+  handle->experts_dir.clear();
 }
+
 extern "C" void linger_infer_destroy(LingerEngineHandle *handle) {
   if (!handle)
     return;
@@ -1180,10 +1884,24 @@ extern "C" void linger_infer_destroy(LingerEngineHandle *handle) {
     std::unique_lock generation_lock(handle->generation_mu);
     std::unique_lock lock(handle->state_mu);
     handle->idle_cv.wait(lock, [&] { return handle->active_calls == 0; });
+    handle->flash_moe.reset();
+    handle->engram_store.reset();
 #if defined(LINGER_WITH_LLAMA)
     if (handle->mmproj) {
       mtmd_free(handle->mmproj);
       handle->mmproj = nullptr;
+    }
+    if (handle->draft_context) {
+      llama_free(handle->draft_context);
+      handle->draft_context = nullptr;
+    }
+    if (handle->draft_model) {
+      llama_model_free(handle->draft_model);
+      handle->draft_model = nullptr;
+    }
+    if (handle->mtp_context) {
+      llama_free(handle->mtp_context);
+      handle->mtp_context = nullptr;
     }
     if (handle->context) {
       llama_free(handle->context);

@@ -1,0 +1,537 @@
+#include "engram/engram_store.h"
+#include "flash_moe/gguf_reader.h"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cmath>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace linger::engram {
+namespace {
+
+constexpr std::size_t kStandaloneHeaderSize = 64;
+
+void put_u32(std::uint8_t *dst, std::size_t off, std::uint32_t v) {
+  for (int i = 0; i < 4; ++i)
+    dst[off + i] = static_cast<std::uint8_t>(v >> (8 * i));
+}
+void put_u64(std::uint8_t *dst, std::size_t off, std::uint64_t v) {
+  for (int i = 0; i < 8; ++i)
+    dst[off + i] = static_cast<std::uint8_t>(v >> (8 * i));
+}
+std::uint32_t get_u32(const std::uint8_t *src, std::size_t off) {
+  std::uint32_t v = 0;
+  for (int i = 3; i >= 0; --i)
+    v = (v << 8) | src[off + i];
+  return v;
+}
+std::uint64_t get_u64(const std::uint8_t *src, std::size_t off) {
+  std::uint64_t v = 0;
+  for (int i = 7; i >= 0; --i)
+    v = (v << 8) | src[off + i];
+  return v;
+}
+
+float fp16_to_f32(std::uint16_t h) {
+  const std::uint32_t sign = (static_cast<std::uint32_t>(h) & 0x8000u) << 16;
+  const std::uint32_t exp = (h >> 10) & 0x1fu;
+  const std::uint32_t frac = h & 0x03ffu;
+  std::uint32_t bits = 0;
+  if (exp == 0) {
+    if (frac == 0) {
+      bits = sign;
+    } else {
+      float val = std::ldexp(static_cast<float>(frac), -24);
+      return sign ? -val : val;
+    }
+  } else if (exp == 31) {
+    bits = sign | 0x7f800000u | (frac << 13);
+  } else {
+    bits = sign | ((exp + 112u) << 23) | (frac << 13);
+  }
+  float out = 0.0f;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
+}
+
+bool dequantize_row(std::uint32_t ggml_type, const std::uint8_t *raw,
+                    std::uint32_t row_dim, std::vector<float> &out) {
+  out.resize(row_dim);
+  switch (ggml_type) {
+  case 0: // F32
+    std::memcpy(out.data(), raw, static_cast<std::size_t>(row_dim) * 4u);
+    return true;
+  case 1: // F16
+    for (std::uint32_t i = 0; i < row_dim; ++i) {
+      const std::uint16_t h = static_cast<std::uint16_t>(raw[i * 2]) |
+                              (static_cast<std::uint16_t>(raw[i * 2 + 1]) << 8);
+      out[i] = fp16_to_f32(h);
+    }
+    return true;
+  case 2: { // Q4_0 (block=32, 2B f16 scale + 16B nibbles)
+    if (row_dim % 32 != 0)
+      return false;
+    const std::uint32_t blocks = row_dim / 32;
+    for (std::uint32_t b = 0; b < blocks; ++b) {
+      const std::uint8_t *blk = raw + b * 18;
+      const std::uint16_t h =
+          static_cast<std::uint16_t>(blk[0]) |
+          (static_cast<std::uint16_t>(blk[1]) << 8);
+      const float d = fp16_to_f32(h);
+      for (std::uint32_t j = 0; j < 16; ++j) {
+        const int lo = static_cast<int>(blk[2 + j] & 0x0fu) - 8;
+        const int hi = static_cast<int>(blk[2 + j] >> 4) - 8;
+        out[b * 32 + j] = d * static_cast<float>(lo);
+        out[b * 32 + j + 16] = d * static_cast<float>(hi);
+      }
+    }
+    return true;
+  }
+  case 8: { // Q8_0 (block=32, 2B f16 scale + 32B int8)
+    if (row_dim % 32 != 0)
+      return false;
+    const std::uint32_t blocks = row_dim / 32;
+    for (std::uint32_t b = 0; b < blocks; ++b) {
+      const std::uint8_t *blk = raw + b * 34;
+      const std::uint16_t h =
+          static_cast<std::uint16_t>(blk[0]) |
+          (static_cast<std::uint16_t>(blk[1]) << 8);
+      const float d = fp16_to_f32(h);
+      for (std::uint32_t j = 0; j < 32; ++j) {
+        const std::int8_t q = static_cast<std::int8_t>(blk[2 + j]);
+        out[b * 32 + j] = d * static_cast<float>(q);
+      }
+    }
+    return true;
+  }
+  default:
+    return false;
+  }
+}
+
+bool pread_exact(int fd, std::uint64_t offset, void *dst, std::size_t length) {
+  auto *out = static_cast<std::uint8_t *>(dst);
+  std::size_t done = 0;
+  while (done < length) {
+    ssize_t n = -1;
+    do {
+      n = ::pread(fd, out + done, length - done,
+                  static_cast<off_t>(offset + done));
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0)
+      return false;
+    done += static_cast<std::size_t>(n);
+  }
+  return true;
+}
+
+} // namespace
+
+EngramOffloadStore::~EngramOffloadStore() { close(); }
+
+bool EngramOffloadStore::open(const std::filesystem::path &path,
+                              std::uint64_t max_resident_bytes, bool use_mmap,
+                              std::string &error) {
+  std::lock_guard lock(mu_);
+  close();
+
+  const long pgsz = ::sysconf(_SC_PAGESIZE);
+  os_page_size_ = pgsz > 0 ? static_cast<std::size_t>(pgsz) : 4096u;
+  max_resident_bytes_ =
+      std::max<std::uint64_t>(max_resident_bytes, os_page_size_);
+
+  std::error_code ec;
+  const auto fsize = std::filesystem::file_size(path, ec);
+  if (ec || fsize < 16) {
+    error = "engram PLE file missing or too small: " + path.string();
+    return false;
+  }
+
+  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    error = "failed opening engram PLE file: " + path.string();
+    return false;
+  }
+
+  char magic[8]{};
+  if (!pread_exact(fd, 0, magic, sizeof(magic))) {
+    ::close(fd);
+    error = "failed reading engram PLE header";
+    return false;
+  }
+
+  if (std::memcmp(magic, "GGUF", 4) == 0) {
+    linger::flash_moe::GgufFileInfo info{};
+    if (!linger::flash_moe::parse_gguf_file(path, info, error)) {
+      ::close(fd);
+      return false;
+    }
+    const linger::flash_moe::GgufTensorInfo *chosen = nullptr;
+    for (const auto &t : info.tensors) {
+      if (t.name.find("per_layer_token_embd") != std::string::npos ||
+          t.name.find("per_layer_tok_embd") != std::string::npos ||
+          t.name.find("engram") != std::string::npos) {
+        chosen = &t;
+        break;
+      }
+    }
+    if (!chosen && !info.tensors.empty()) {
+      for (const auto &t : info.tensors) {
+        if (t.name.find("token_embd") != std::string::npos) {
+          chosen = &t;
+          break;
+        }
+      }
+    }
+    if (!chosen) {
+      ::close(fd);
+      error = "GGUF contains no PLE/Engram embedding tensor: " + path.string();
+      return false;
+    }
+    std::uint64_t blk_elems = 0, blk_bytes = 0;
+    if (!linger::flash_moe::ggml_type_block_info(chosen->ggml_type, blk_elems,
+                                                 blk_bytes) ||
+        chosen->ne[0] % blk_elems != 0) {
+      ::close(fd);
+      error = "unsupported Engram tensor quantization type";
+      return false;
+    }
+    row_dim_ = static_cast<std::uint32_t>(chosen->ne[0]);
+    row_bytes_ = (chosen->ne[0] / blk_elems) * blk_bytes;
+    n_rows_ = chosen->n_dims >= 2 ? chosen->ne[1] : 1;
+    for (std::uint32_t d = 2; d < chosen->n_dims; ++d)
+      n_rows_ *= chosen->ne[d];
+    ggml_type_ = chosen->ggml_type;
+    table_offset_ = chosen->file_offset;
+    table_bytes_ = chosen->byte_size;
+    is_gguf_backing_ = true;
+  } else if (std::memcmp(magic, "LENGRAM1", 8) == 0) {
+    if (fsize < kStandaloneHeaderSize) {
+      ::close(fd);
+      error = "truncated LENGRAM1 table";
+      return false;
+    }
+    std::array<std::uint8_t, kStandaloneHeaderSize> hdr{};
+    if (!pread_exact(fd, 0, hdr.data(), hdr.size())) {
+      ::close(fd);
+      error = "failed reading LENGRAM1 header";
+      return false;
+    }
+    const std::uint32_t version = get_u32(hdr.data(), 8);
+    ggml_type_ = get_u32(hdr.data(), 12);
+    row_dim_ = get_u32(hdr.data(), 16);
+    n_rows_ = get_u64(hdr.data(), 24);
+    table_offset_ = get_u64(hdr.data(), 32);
+    std::uint64_t blk_elems = 0, blk_bytes = 0;
+    if (version != 1 || n_rows_ == 0 || row_dim_ == 0 ||
+        !linger::flash_moe::ggml_type_block_info(ggml_type_, blk_elems,
+                                                 blk_bytes) ||
+        row_dim_ % blk_elems != 0) {
+      ::close(fd);
+      error = "invalid LENGRAM1 header metadata";
+      return false;
+    }
+    row_bytes_ = (static_cast<std::uint64_t>(row_dim_) / blk_elems) * blk_bytes;
+    table_bytes_ = row_bytes_ * n_rows_;
+    if (table_offset_ < kStandaloneHeaderSize || table_offset_ > fsize ||
+        table_bytes_ > static_cast<std::uint64_t>(fsize) - table_offset_) {
+      ::close(fd);
+      error = "LENGRAM1 payload out of bounds";
+      return false;
+    }
+    is_gguf_backing_ = false;
+  } else {
+    ::close(fd);
+    error = "unrecognized Engram PLE format (expected GGUF or LENGRAM1)";
+    return false;
+  }
+
+  fd_ = fd;
+  using_mmap_ = false;
+  if (use_mmap) {
+    void *ptr = ::mmap(nullptr, static_cast<std::size_t>(fsize), PROT_READ,
+                       MAP_PRIVATE, fd_, 0);
+    if (ptr != MAP_FAILED) {
+      mapped_ptr_ = ptr;
+      mapped_len_ = static_cast<std::size_t>(fsize);
+      using_mmap_ = true;
+#if defined(MADV_RANDOM)
+      // Disable OS sequential readahead so sparse lookups never bloat RSS.
+      ::madvise(mapped_ptr_, mapped_len_, MADV_RANDOM);
+#endif
+    }
+  }
+
+  open_ = true;
+  return true;
+}
+
+void EngramOffloadStore::close() {
+  if (mapped_ptr_ != nullptr && mapped_len_ > 0) {
+#if defined(MADV_DONTNEED)
+    ::madvise(mapped_ptr_, mapped_len_, MADV_DONTNEED);
+#endif
+    ::munmap(mapped_ptr_, mapped_len_);
+  }
+  mapped_ptr_ = nullptr;
+  mapped_len_ = 0;
+  if (fd_ >= 0) {
+    ::close(fd_);
+    fd_ = -1;
+  }
+  page_fifo_.clear();
+  resident_pages_.clear();
+  row_fifo_.clear();
+  row_cache_.clear();
+  row_cache_bytes_ = 0;
+  open_ = false;
+  using_mmap_ = false;
+}
+
+void EngramOffloadStore::track_mmap_pages_locked(std::uint64_t byte_begin,
+                                                 std::uint64_t byte_end) {
+  if (!using_mmap_ || mapped_ptr_ == nullptr || byte_end <= byte_begin)
+    return;
+  const std::uint64_t max_pages =
+      std::max<std::uint64_t>(1, max_resident_bytes_ / os_page_size_);
+  const std::uint64_t p_first = byte_begin / os_page_size_;
+  const std::uint64_t p_last = (byte_end - 1) / os_page_size_;
+
+  for (std::uint64_t p = p_first; p <= p_last; ++p) {
+    if (resident_pages_.count(p) != 0) {
+      ++cache_hits_;
+      continue;
+    }
+    resident_pages_.insert(p);
+    page_fifo_.push_back(p);
+  }
+
+  while (resident_pages_.size() > max_pages && !page_fifo_.empty()) {
+    const std::uint64_t evict_p = page_fifo_.front();
+    page_fifo_.pop_front();
+    if (resident_pages_.erase(evict_p) > 0) {
+      const std::size_t off = static_cast<std::size_t>(evict_p * os_page_size_);
+      if (off < mapped_len_) {
+        const std::size_t len =
+            std::min<std::size_t>(os_page_size_, mapped_len_ - off);
+#if defined(MADV_DONTNEED)
+        ::madvise(static_cast<std::uint8_t *>(mapped_ptr_) + off, len,
+                  MADV_DONTNEED);
+#endif
+      }
+      ++page_evictions_;
+    }
+  }
+}
+
+bool EngramOffloadStore::read_raw_row_locked(
+    std::uint64_t row_id, std::vector<std::uint8_t> &raw_out,
+    std::string *error) {
+  if (!open_ || row_id >= n_rows_) {
+    if (error)
+      *error = "engram row_id out of range";
+    return false;
+  }
+  ++lookups_;
+  const std::uint64_t offset = table_offset_ + row_id * row_bytes_;
+
+  if (using_mmap_ && mapped_ptr_ != nullptr) {
+    if (offset + row_bytes_ > mapped_len_) {
+      if (error)
+        *error = "engram mmap offset out of range";
+      return false;
+    }
+    raw_out.resize(static_cast<std::size_t>(row_bytes_));
+    std::memcpy(raw_out.data(),
+                static_cast<const std::uint8_t *>(mapped_ptr_) + offset,
+                static_cast<std::size_t>(row_bytes_));
+    track_mmap_pages_locked(offset, offset + row_bytes_);
+    return true;
+  }
+
+  auto it = row_cache_.find(row_id);
+  if (it != row_cache_.end()) {
+    ++cache_hits_;
+    raw_out = it->second;
+    return true;
+  }
+
+  raw_out.resize(static_cast<std::size_t>(row_bytes_));
+  if (!pread_exact(fd_, offset, raw_out.data(),
+                   static_cast<std::size_t>(row_bytes_))) {
+    if (error)
+      *error = "engram pread failed";
+    return false;
+  }
+
+  // Enforce bounded residency for pread fallback cache too.
+  while (row_cache_bytes_ + row_bytes_ > max_resident_bytes_ &&
+         !row_fifo_.empty()) {
+    const std::uint64_t victim = row_fifo_.front();
+    row_fifo_.pop_front();
+    auto vit = row_cache_.find(victim);
+    if (vit != row_cache_.end()) {
+      row_cache_bytes_ = row_cache_bytes_ >= vit->second.size()
+                             ? row_cache_bytes_ - vit->second.size()
+                             : 0;
+      row_cache_.erase(vit);
+      ++page_evictions_;
+    }
+  }
+  if (row_bytes_ <= max_resident_bytes_) {
+    row_cache_[row_id] = raw_out;
+    row_fifo_.push_back(row_id);
+    row_cache_bytes_ += row_bytes_;
+  }
+  return true;
+}
+
+bool EngramOffloadStore::lookup_row(std::uint64_t row_id,
+                                    std::vector<float> &out_f32,
+                                    std::string *error) {
+  std::vector<std::uint8_t> raw;
+  std::uint32_t gtype = 0;
+  std::uint32_t dim = 0;
+  {
+    std::lock_guard lock(mu_);
+    if (!read_raw_row_locked(row_id, raw, error))
+      return false;
+    gtype = ggml_type_;
+    dim = row_dim_;
+  }
+  if (!dequantize_row(gtype, raw.data(), dim, out_f32)) {
+    if (error)
+      *error = "failed dequantizing engram row";
+    return false;
+  }
+  return true;
+}
+
+std::uint64_t EngramOffloadStore::hash_ngram_row(const std::uint32_t *tokens,
+                                                 std::size_t token_count,
+                                                 std::uint32_t layer_id,
+                                                 std::uint64_t n_rows) {
+  if (n_rows == 0)
+    return 0;
+  std::uint64_t h = 1469598103934665603ull ^ (static_cast<std::uint64_t>(layer_id) * 0x9e3779b97f4a7c15ull);
+  for (std::size_t i = 0; i < token_count; ++i) {
+    h ^= static_cast<std::uint64_t>(tokens[i]);
+    h *= 1099511628211ull;
+  }
+  return h % n_rows;
+}
+
+bool EngramOffloadStore::lookup_ngram(const std::uint32_t *tokens,
+                                      std::size_t token_count,
+                                      std::uint32_t layer_id,
+                                      std::vector<float> &out_f32,
+                                      std::string *error) {
+  std::uint64_t rows = 0;
+  {
+    std::lock_guard lock(mu_);
+    if (!open_ || n_rows_ == 0) {
+      if (error)
+        *error = "engram store is not open";
+      return false;
+    }
+    rows = n_rows_;
+  }
+  const std::uint64_t row_id =
+      hash_ngram_row(tokens, token_count, layer_id, rows);
+  return lookup_row(row_id, out_f32, error);
+}
+
+std::uint64_t EngramOffloadStore::evict_all_resident() {
+  std::lock_guard lock(mu_);
+  if (!open_)
+    return 0;
+  std::uint64_t freed = 0;
+  if (using_mmap_ && mapped_ptr_ != nullptr && mapped_len_ > 0) {
+    freed = static_cast<std::uint64_t>(resident_pages_.size()) * os_page_size_;
+    page_evictions_ += resident_pages_.size();
+#if defined(MADV_DONTNEED)
+    ::madvise(mapped_ptr_, mapped_len_, MADV_DONTNEED);
+#endif
+    resident_pages_.clear();
+    page_fifo_.clear();
+  }
+  if (!row_cache_.empty()) {
+    freed += row_cache_bytes_;
+    page_evictions_ += row_cache_.size();
+    row_cache_.clear();
+    row_fifo_.clear();
+    row_cache_bytes_ = 0;
+  }
+  return freed;
+}
+
+EngramStats EngramOffloadStore::stats() const {
+  std::lock_guard lock(mu_);
+  EngramStats s{};
+  s.n_rows = n_rows_;
+  s.row_dim = row_dim_;
+  s.ggml_type = ggml_type_;
+  s.row_bytes = row_bytes_;
+  s.table_bytes = table_bytes_;
+  s.resident_bytes =
+      using_mmap_
+          ? static_cast<std::uint64_t>(resident_pages_.size()) * os_page_size_
+          : row_cache_bytes_;
+  s.max_resident_bytes = max_resident_bytes_;
+  s.lookups = lookups_;
+  s.cache_hits = cache_hits_;
+  s.page_evictions = page_evictions_;
+  s.using_mmap = using_mmap_;
+  s.is_gguf_backing = is_gguf_backing_;
+  return s;
+}
+
+bool EngramOffloadStore::write_standalone_table(
+    const std::filesystem::path &path, std::uint64_t n_rows,
+    std::uint32_t row_dim, std::uint32_t ggml_type,
+    const std::uint8_t *raw_data, std::size_t raw_bytes, std::string &error) {
+  std::uint64_t blk_elems = 0, blk_bytes = 0;
+  if (n_rows == 0 || row_dim == 0 ||
+      !linger::flash_moe::ggml_type_block_info(ggml_type, blk_elems,
+                                               blk_bytes) ||
+      row_dim % blk_elems != 0) {
+    error = "invalid standalone engram parameters";
+    return false;
+  }
+  const std::uint64_t expected_bytes =
+      n_rows * ((static_cast<std::uint64_t>(row_dim) / blk_elems) * blk_bytes);
+  if (raw_bytes != expected_bytes) {
+    error = "raw_bytes does not match n_rows * row_bytes";
+    return false;
+  }
+  std::array<std::uint8_t, kStandaloneHeaderSize> hdr{};
+  std::memcpy(hdr.data(), "LENGRAM1", 8);
+  put_u32(hdr.data(), 8, 1);
+  put_u32(hdr.data(), 12, ggml_type);
+  put_u32(hdr.data(), 16, row_dim);
+  put_u64(hdr.data(), 24, n_rows);
+  put_u64(hdr.data(), 32, kStandaloneHeaderSize);
+
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out) {
+    error = "failed creating standalone engram file: " + path.string();
+    return false;
+  }
+  out.write(reinterpret_cast<const char *>(hdr.data()), hdr.size());
+  out.write(reinterpret_cast<const char *>(raw_data),
+            static_cast<std::streamsize>(raw_bytes));
+  out.flush();
+  if (!out) {
+    error = "failed writing standalone engram file";
+    return false;
+  }
+  return true;
+}
+
+} // namespace linger::engram

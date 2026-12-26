@@ -103,7 +103,15 @@ def verify(path: pathlib.Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(); parser.add_argument("path"); args = parser.parse_args()
-    root = pathlib.Path(args.path); files = [root] if root.is_file() else sorted(root.rglob("*.so")) + ([root / "linger-infer-bench"] if (root / "linger-infer-bench").is_file() else [])
+    root = pathlib.Path(args.path)
+    if root.is_file():
+        files = [root]
+    else:
+        files = sorted(root.rglob("*.so"))
+        for exe_name in ("linger-infer-bench", "linger-infer-pack-experts"):
+            exe_path = root / exe_name
+            if exe_path.is_file():
+                files.append(exe_path)
     if not files: raise SystemExit(f"{root}: no ELF files found")
     for file in files: verify(file)
     return 0

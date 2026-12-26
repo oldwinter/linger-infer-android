@@ -75,8 +75,9 @@ jobs:
           test -x "$llvm_readelf"
           mapfile -t libraries < <(find build-android -type f -name '*.so' -print | sort)
           test "${#libraries[@]}" -gt 0
-          artifacts=("${libraries[@]}")
-          test -f build-android/linger-infer-bench && artifacts+=(build-android/linger-infer-bench)
+          test -f build-android/linger-infer-bench
+          test -f build-android/linger-infer-pack-experts
+          artifacts=("${libraries[@]}" build-android/linger-infer-bench build-android/linger-infer-pack-experts)
           for so in "${artifacts[@]}"; do
             echo "===== $so program headers ====="
             "$llvm_readelf" -lW "$so" | awk '/LOAD/{print}'
@@ -96,17 +97,28 @@ jobs:
           cp build-android/liblinger_infer.so dist/lib/
           cp build-android/liblinger_infer_jni.so dist/lib/
           cp build-android/linger-infer-bench dist/
+          cp build-android/linger-infer-pack-experts dist/
           cp include/linger_infer_capi.h dist/include/
           cp scripts/bench_dimensity_adb.sh dist/
-          printf '{"version":"%s","abi":"arm64-v8a","min_android_api":29}\n' "$version" > dist/manifest.json
+          cp scripts/adb-bench.sh dist/
+          printf '{"version":"%s","abi":"arm64-v8a","min_android_api":29,"abi_version":2}\n' "$version" > dist/manifest.json
           tar -czf "linger-infer-android-${version}-arm64-v8a.tar.gz" -C dist .
           cp build-android/linger-infer-bench "linger-infer-bench-${version}-arm64-v8a"
+          cp build-android/linger-infer-pack-experts "linger-infer-pack-experts-${version}-arm64-v8a"
           cp scripts/bench_dimensity_adb.sh bench_dimensity_adb.sh
-          sha256sum "linger-infer-android-${version}-arm64-v8a.tar.gz" "linger-infer-bench-${version}-arm64-v8a" bench_dimensity_adb.sh > SHA256SUMS.txt
+          cp scripts/adb-bench.sh adb-bench.sh
+          sha256sum \
+            "linger-infer-android-${version}-arm64-v8a.tar.gz" \
+            "linger-infer-bench-${version}-arm64-v8a" \
+            "linger-infer-pack-experts-${version}-arm64-v8a" \
+            bench_dimensity_adb.sh \
+            adb-bench.sh > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             linger-infer-android-*-arm64-v8a.tar.gz
             linger-infer-bench-*-arm64-v8a
+            linger-infer-pack-experts-*-arm64-v8a
             bench_dimensity_adb.sh
+            adb-bench.sh
             SHA256SUMS.txt
