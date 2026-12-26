@@ -48,6 +48,50 @@ std::int32_t sample_categorical(const std::vector<float> &probs,
 
 } // namespace
 
+DraftKvSyncPlan
+plan_chunked_kv_sync(const std::vector<std::int32_t> &cached_kv,
+                     const std::vector<std::int32_t> &target_history,
+                     std::size_t max_batch_tokens) {
+  DraftKvSyncPlan plan{};
+  const std::size_t batch_cap = std::max<std::size_t>(1, max_batch_tokens);
+  std::size_t common = 0;
+  while (common < cached_kv.size() && common < target_history.size() &&
+         cached_kv[common] == target_history[common]) {
+    ++common;
+  }
+  plan.common_prefix = common;
+  plan.needs_rollback = (common < cached_kv.size());
+  for (std::size_t pos = common; pos < target_history.size(); pos += batch_cap) {
+    const std::size_t count =
+        std::min<std::size_t>(batch_cap, target_history.size() - pos);
+    plan.chunks.push_back(KvSyncChunk{pos, count});
+  }
+  return plan;
+}
+
+void MtpDraftState::reset(std::size_t embd_dim) {
+  accepted_hidden.clear();
+  mtp_kv_tokens.clear();
+  n_embd_nextn = embd_dim;
+  has_valid_hidden = false;
+}
+
+void MtpDraftState::capture_hidden(const float *hidden_row, std::size_t dim) {
+  if (!hidden_row || dim == 0) {
+    has_valid_hidden = false;
+    return;
+  }
+  n_embd_nextn = dim;
+  accepted_hidden.assign(hidden_row, hidden_row + dim);
+  has_valid_hidden = true;
+}
+
+DraftKvSyncPlan
+MtpDraftState::plan_kv_sync(const std::vector<std::int32_t> &history,
+                            std::size_t max_batch_tokens) const {
+  return plan_chunked_kv_sync(mtp_kv_tokens, history, max_batch_tokens);
+}
+
 const char *speculative_mode_name(LingerSpeculativeMode mode) {
   switch (mode) {
   case LINGER_SPECULATIVE_NONE:
@@ -70,6 +114,8 @@ const char *speculative_mode_name(LingerSpeculativeMode mode) {
 LingerSpeculativeMode
 resolve_speculative_mode(LingerSpeculativeMode requested,
                          const SpeculativeCapabilities &caps) {
+  const bool draft_executable =
+      caps.has_draft_model && !caps.dflash2_requires_feature_tap;
   switch (requested) {
   case LINGER_SPECULATIVE_NONE:
     return LINGER_SPECULATIVE_NONE;
@@ -79,18 +125,18 @@ resolve_speculative_mode(LingerSpeculativeMode requested,
     return caps.has_mtp_heads ? LINGER_SPECULATIVE_MTP
                               : LINGER_SPECULATIVE_NGRAM;
   case LINGER_SPECULATIVE_DFLASH2:
-    if (caps.has_draft_model)
+    if (draft_executable)
       return LINGER_SPECULATIVE_DFLASH2;
     return LINGER_SPECULATIVE_NGRAM;
   case LINGER_SPECULATIVE_DRAFT:
-    if (caps.has_draft_model)
+    if (draft_executable)
       return caps.is_dflash2_draft ? LINGER_SPECULATIVE_DFLASH2
                                    : LINGER_SPECULATIVE_DRAFT;
     return LINGER_SPECULATIVE_NGRAM;
   case LINGER_SPECULATIVE_AUTO:
     if (caps.has_mtp_heads)
       return LINGER_SPECULATIVE_MTP;
-    if (caps.has_draft_model)
+    if (draft_executable)
       return caps.is_dflash2_draft ? LINGER_SPECULATIVE_DFLASH2
                                    : LINGER_SPECULATIVE_DRAFT;
     return LINGER_SPECULATIVE_NGRAM;
@@ -143,10 +189,20 @@ NgramDrafter::draft(const std::vector<std::int32_t> &history,
 void SpeculativeDecoder::configure(LingerSpeculativeMode requested_mode,
                                    const SpeculativeCapabilities &caps,
                                    std::size_t max_draft_tokens) {
+  // Always clear stale provider before reconfiguring (prevents dangling
+  // callbacks across model reloads).
+  draft_provider_ = nullptr;
   requested_mode_ = requested_mode;
   active_mode_ = resolve_speculative_mode(requested_mode, caps);
   max_draft_tokens_ = std::max<std::size_t>(1, max_draft_tokens);
   ngram_ = NgramDrafter(2, 4, max_draft_tokens_);
+  reset_stats();
+}
+
+void SpeculativeDecoder::reset() {
+  draft_provider_ = nullptr;
+  requested_mode_ = LINGER_SPECULATIVE_NONE;
+  active_mode_ = LINGER_SPECULATIVE_NONE;
   reset_stats();
 }
 

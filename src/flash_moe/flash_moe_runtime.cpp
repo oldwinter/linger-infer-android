@@ -55,12 +55,14 @@ bool FlashMoeRuntime::open(const std::filesystem::path &experts_dir,
 
 void FlashMoeRuntime::close() {
   active_ = false;
-  scheduler_.reset();
-  cache_.reset();
+  // Drain and join all async I/O worker threads BEFORE destroying scheduler or
+  // ElasticExpertCache so no in-flight completion can touch freed slabs/cache.
   if (io_) {
-    io_->close_all();
+    io_->shutdown();
     io_.reset();
   }
+  scheduler_.reset();
+  cache_.reset();
   shard_handles_.clear();
 }
 

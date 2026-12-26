@@ -14,10 +14,6 @@ std::uint32_t bytes_to_mb_ceil_if_nonzero(std::uint64_t bytes) {
   return static_cast<std::uint32_t>((bytes + kBytesPerMb - 1) / kBytesPerMb);
 }
 
-std::uint32_t bytes_to_mb_floor(std::uint64_t bytes) {
-  return static_cast<std::uint32_t>(bytes / kBytesPerMb);
-}
-
 void release_slabs_outside_lock(
     std::vector<std::shared_ptr<ExpertSlab>> &slabs) {
   for (auto &s : slabs) {
@@ -61,9 +57,9 @@ void PinGuard::reset() noexcept {
   ElasticExpertCache *local_cache = cache_;
   cache_ = nullptr;
   const std::uint32_t prev =
-      local_slab->pin_count.fetch_sub(1, std::memory_order_acq_rel);
+      local_slab->pin_count.fetch_sub(1, std::memory_order_seq_cst);
   if (prev == 1 && local_cache != nullptr &&
-      local_slab->park_deferred.load(std::memory_order_acquire)) {
+      local_slab->park_deferred.load(std::memory_order_seq_cst)) {
     local_cache->on_pin_released(local_slab);
   }
 }
@@ -127,7 +123,7 @@ void ElasticExpertCache::evict_to_budget_locked(
   candidates.reserve(slabs_.size());
   for (const auto &[k, s] : slabs_) {
     if (s->pin_count.load(std::memory_order_acquire) == 0 &&
-        s->state != SlabState::Loading) {
+        s->state.load(std::memory_order_acquire) != SlabState::Loading) {
       candidates.push_back(Candidate{k, eviction_score_locked(*s), s});
     }
   }
@@ -186,15 +182,15 @@ ElasticExpertCache::acquire_or_reserve(ExpertKey key,
     if (it != slabs_.end()) {
       auto &existing = it->second;
       if (!existing->unmapped.load(std::memory_order_acquire)) {
-        std::lock_guard rlock(existing->ready_mu);
-        if (existing->state == SlabState::Ready) {
+        const SlabState st = existing->state.load(std::memory_order_acquire);
+        if (st == SlabState::Ready) {
           existing->last_access_tick = tick_;
           existing->decayed_freq += 1.0;
           res.pin = PinGuard(this, existing);
           res.cache_hit = true;
           return res;
         }
-        if (existing->state == SlabState::Loading) {
+        if (st == SlabState::Loading) {
           existing->last_access_tick = tick_;
           res.pin = PinGuard(this, existing);
           res.in_flight = true;
@@ -225,7 +221,7 @@ ElasticExpertCache::acquire_or_reserve(ExpertKey key,
     new_slab->aligned_bytes = aligned_bytes;
     new_slab->last_access_tick = tick_;
     new_slab->decayed_freq = 1.0;
-    new_slab->state = SlabState::Loading;
+    new_slab->state.store(SlabState::Loading, std::memory_order_release);
 
     slabs_.emplace(key, new_slab);
     resident_bytes_ += aligned_bytes;
@@ -321,8 +317,8 @@ ParkMemoryStats ElasticExpertCache::park_memory(std::uint32_t target_free_mb) {
     unpinned.reserve(slabs_.size());
 
     for (const auto &[k, s] : slabs_) {
-      if (s->pin_count.load(std::memory_order_acquire) == 0 &&
-          s->state != SlabState::Loading) {
+      if (s->pin_count.load(std::memory_order_seq_cst) == 0 &&
+          s->state.load(std::memory_order_acquire) != SlabState::Loading) {
         unpinned.push_back(Candidate{k, eviction_score_locked(*s), s});
       } else {
         pinned.push_back(s);
@@ -339,7 +335,7 @@ ParkMemoryStats ElasticExpertCache::park_memory(std::uint32_t target_free_mb) {
     for (auto &c : unpinned) {
       if (target_free_bytes > 0 && freed >= target_free_bytes)
         break;
-      if (c.slab->pin_count.load(std::memory_order_acquire) != 0)
+      if (c.slab->pin_count.load(std::memory_order_seq_cst) != 0)
         continue;
       auto it = slabs_.find(c.key);
       if (it == slabs_.end() || it->second.get() != c.slab.get())
@@ -355,10 +351,26 @@ ParkMemoryStats ElasticExpertCache::park_memory(std::uint32_t target_free_mb) {
     }
 
     // If still short of target_free_bytes, mark active pinned slabs for
-    // immediate post-step reclamation upon PinGuard release.
+    // immediate post-step reclamation. Using seq_cst store + immediate re-check
+    // of pin_count closes the Dekker race with PinGuard::reset().
     if (freed < target_free_bytes) {
       for (auto &s : pinned) {
-        s->park_deferred.store(true, std::memory_order_release);
+        s->park_deferred.store(true, std::memory_order_seq_cst);
+        if (s->pin_count.load(std::memory_order_seq_cst) == 0 &&
+            s->state.load(std::memory_order_acquire) != SlabState::Loading) {
+          auto it = slabs_.find(s->key);
+          if (it != slabs_.end() && it->second.get() == s.get()) {
+            const std::uint64_t sz = s->aligned_bytes;
+            resident_bytes_ = resident_bytes_ >= sz ? resident_bytes_ - sz : 0;
+            auto &lb = layer_bytes_[s->key.layer_id];
+            lb = lb >= sz ? lb - sz : 0;
+            freed += sz;
+            ++stats.evicted_slabs;
+            slabs_.erase(it);
+            to_release.push_back(s);
+            continue;
+          }
+        }
         ++stats.deferred_pinned_slabs;
       }
     }
@@ -375,7 +387,7 @@ ParkMemoryStats ElasticExpertCache::park_memory(std::uint32_t target_free_mb) {
   stats.elapsed_ms = static_cast<std::uint64_t>(elapsed.count());
   stats.freed_mb = bytes_to_mb_ceil_if_nonzero(stats.freed_bytes);
   stats.remaining_resident_mb =
-      bytes_to_mb_floor(stats.remaining_resident_bytes);
+      bytes_to_mb_ceil_if_nonzero(stats.remaining_resident_bytes);
   return stats;
 }
 
@@ -409,7 +421,7 @@ std::uint64_t ElasticExpertCache::resident_bytes() const {
 }
 
 std::uint32_t ElasticExpertCache::resident_mb() const {
-  return bytes_to_mb_floor(resident_bytes());
+  return bytes_to_mb_ceil_if_nonzero(resident_bytes());
 }
 
 std::size_t ElasticExpertCache::resident_slab_count() const {

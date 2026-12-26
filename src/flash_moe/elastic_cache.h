@@ -47,22 +47,27 @@ struct ExpertSlab {
 
   std::mutex ready_mu;
   std::condition_variable ready_cv;
-  SlabState state = SlabState::Loading;
+  std::atomic<SlabState> state{SlabState::Loading};
 
   // Protected by ElasticExpertCache::mu_
   std::uint64_t last_access_tick = 0;
   double decayed_freq = 1.0;
 
   bool wait_until_ready() {
+    if (state.load(std::memory_order_acquire) != SlabState::Loading) {
+      return state.load(std::memory_order_acquire) == SlabState::Ready;
+    }
     std::unique_lock lock(ready_mu);
-    ready_cv.wait(lock, [&] { return state != SlabState::Loading; });
-    return state == SlabState::Ready;
+    ready_cv.wait(lock, [&] {
+      return state.load(std::memory_order_acquire) != SlabState::Loading;
+    });
+    return state.load(std::memory_order_acquire) == SlabState::Ready;
   }
 
   void mark_ready() {
     {
       std::lock_guard lock(ready_mu);
-      state = SlabState::Ready;
+      state.store(SlabState::Ready, std::memory_order_release);
     }
     ready_cv.notify_all();
   }
@@ -70,14 +75,13 @@ struct ExpertSlab {
   void mark_failed() {
     {
       std::lock_guard lock(ready_mu);
-      state = SlabState::Failed;
+      state.store(SlabState::Failed, std::memory_order_release);
     }
     ready_cv.notify_all();
   }
 
-  bool is_ready() {
-    std::lock_guard lock(ready_mu);
-    return state == SlabState::Ready;
+  bool is_ready() const noexcept {
+    return state.load(std::memory_order_acquire) == SlabState::Ready;
   }
 };
 

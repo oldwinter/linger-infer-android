@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -28,6 +29,7 @@ void print_usage() {
 } // namespace
 
 int main(int argc, char **argv) {
+  try {
   std::vector<fs::path> inputs;
   fs::path output_dir;
   fs::path verify_dir;
@@ -113,4 +115,11 @@ int main(int argc, char **argv) {
       static_cast<unsigned long long>(summary.total_disk_bytes),
       summary.model_fingerprint.c_str());
   return 0;
+  } catch (const std::exception &ex) {
+    std::fprintf(stderr, "PACK ERROR: %s\n", ex.what());
+    return 2;
+  } catch (...) {
+    std::fprintf(stderr, "PACK ERROR: unexpected exception\n");
+    return 2;
+  }
 }

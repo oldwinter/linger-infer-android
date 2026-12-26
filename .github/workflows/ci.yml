@@ -35,6 +35,28 @@ jobs:
           python3 scripts/check_vulkan_headers.py &&
           python3 -m py_compile scripts/verify_elf_16k.py tests/test_verify_elf.py tests/test_cli_and_scripts.py &&
           bash -n scripts/adb-bench.sh scripts/bench_dimensity_adb.sh
+  host-llama:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: {submodules: recursive}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: linger-infer-host-llama-ccache-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', '.gitmodules') }}
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build ccache
+      - name: Configure host with LINGER_ENABLE_LLAMA=ON
+        run: >-
+          cmake -S . -B build-llama -G Ninja
+          -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DLINGER_ENABLE_LLAMA=ON -DGGML_VULKAN=OFF -DGGML_CPU_KLEIDIAI=OFF -DGGML_OPENMP=OFF
+      - name: Build and run host-llama ctest
+        run: cmake --build build-llama --parallel 2 && ctest --test-dir build-llama --output-on-failure
   android:
     runs-on: ubuntu-24.04
     steps:
@@ -95,6 +117,7 @@ jobs:
           -DVulkan_LIBRARY="$VULKAN_LIBRARY"
           -DCMAKE_MAKE_PROGRAM="$ANDROID_SDK_ROOT/cmake/3.22.1/bin/ninja"
           -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DBUILD_TESTING=OFF
           -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON -DGGML_OPENMP=OFF -DLINGER_ENABLE_LLAMA=ON
       - name: Build arm64-v8a
         run: cmake --build build-android --parallel 2

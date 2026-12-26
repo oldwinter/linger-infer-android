@@ -1,4 +1,5 @@
 #include "flash_moe/gguf_reader.h"
+#include "flash_moe/checked_math.h"
 
 #include <cstdio>
 #include <cstring>
@@ -263,18 +264,20 @@ std::uint64_t ggml_tensor_byte_size(std::uint32_t ggml_type,
   std::uint64_t block_elems = 0;
   std::uint64_t block_bytes = 0;
   if (!ggml_type_block_info(ggml_type, block_elems, block_bytes) ||
-      n_dims == 0 || n_dims > 4)
+      n_dims == 0 || n_dims > 4 || block_elems == 0 || block_bytes == 0)
     return 0;
   if (ne[0] == 0 || ne[0] % block_elems != 0)
     return 0;
-  std::uint64_t row_bytes = (ne[0] / block_elems) * block_bytes;
+  std::uint64_t row_bytes = 0;
+  if (!checked_mul_u64(ne[0] / block_elems, block_bytes, &row_bytes) ||
+      row_bytes == 0)
+    return 0;
   std::uint64_t total = row_bytes;
   for (std::uint32_t d = 1; d < n_dims; ++d) {
     if (ne[d] == 0)
       return 0;
-    if (total > std::numeric_limits<std::uint64_t>::max() / ne[d])
+    if (!checked_mul_u64(total, ne[d], &total))
       return 0;
-    total *= ne[d];
   }
   return total;
 }

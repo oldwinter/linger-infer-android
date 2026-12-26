@@ -1,4 +1,5 @@
 #include "engram/engram_store.h"
+#include "flash_moe/checked_math.h"
 #include "flash_moe/gguf_reader.h"
 
 #include <algorithm>
@@ -16,6 +17,19 @@ namespace linger::engram {
 namespace {
 
 constexpr std::size_t kStandaloneHeaderSize = 64;
+constexpr std::uint64_t kMaxEngramRowDim = 1ull << 20; // 1M elements per row
+
+bool is_supported_engram_ggml_type(std::uint32_t ggml_type) {
+  return ggml_type == 0 || ggml_type == 1 || ggml_type == 2 ||
+         ggml_type == 8 || ggml_type == 30;
+}
+
+float bf16_to_f32(std::uint16_t h) {
+  const std::uint32_t bits = static_cast<std::uint32_t>(h) << 16;
+  float out = 0.0f;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
+}
 
 void put_u32(std::uint8_t *dst, std::size_t off, std::uint32_t v) {
   for (int i = 0; i < 4; ++i)
@@ -110,6 +124,13 @@ bool dequantize_row(std::uint32_t ggml_type, const std::uint8_t *raw,
     }
     return true;
   }
+  case 30: // BF16
+    for (std::uint32_t i = 0; i < row_dim; ++i) {
+      const std::uint16_t h = static_cast<std::uint16_t>(raw[i * 2]) |
+                              (static_cast<std::uint16_t>(raw[i * 2 + 1]) << 8);
+      out[i] = bf16_to_f32(h);
+    }
+    return true;
   default:
     return false;
   }
@@ -194,22 +215,62 @@ bool EngramOffloadStore::open(const std::filesystem::path &path,
       error = "GGUF contains no PLE/Engram embedding tensor: " + path.string();
       return false;
     }
+    if (!is_supported_engram_ggml_type(chosen->ggml_type)) {
+      ::close(fd);
+      error = "unsupported Engram ggml_type=" +
+              std::to_string(chosen->ggml_type);
+      return false;
+    }
     std::uint64_t blk_elems = 0, blk_bytes = 0;
     if (!linger::flash_moe::ggml_type_block_info(chosen->ggml_type, blk_elems,
                                                  blk_bytes) ||
+        chosen->ne[0] == 0 || chosen->ne[0] > kMaxEngramRowDim ||
         chosen->ne[0] % blk_elems != 0) {
       ::close(fd);
-      error = "unsupported Engram tensor quantization type";
+      error = "invalid Engram tensor row_dim or quantization block alignment";
+      return false;
+    }
+    std::uint64_t computed_row_bytes = 0;
+    if (!linger::flash_moe::checked_mul_u64(chosen->ne[0] / blk_elems,
+                                            blk_bytes, &computed_row_bytes) ||
+        computed_row_bytes == 0) {
+      ::close(fd);
+      error = "Engram tensor row_bytes overflow";
+      return false;
+    }
+    std::uint64_t computed_rows = chosen->n_dims >= 2 ? chosen->ne[1] : 1;
+    for (std::uint32_t d = 2; d < chosen->n_dims; ++d) {
+      if (!linger::flash_moe::checked_mul_u64(computed_rows, chosen->ne[d],
+                                              &computed_rows)) {
+        ::close(fd);
+        error = "Engram tensor row count overflow";
+        return false;
+      }
+    }
+    if (computed_rows == 0 || chosen->file_offset > fsize ||
+        computed_rows > (static_cast<std::uint64_t>(fsize) - chosen->file_offset) /
+                            computed_row_bytes) {
+      ::close(fd);
+      error = "Engram GGUF tensor bounds exceed file size";
+      return false;
+    }
+    std::uint64_t computed_table_bytes = 0;
+    if (!linger::flash_moe::checked_mul_u64(computed_row_bytes, computed_rows,
+                                            &computed_table_bytes) ||
+        computed_table_bytes != chosen->byte_size ||
+        computed_table_bytes >
+            static_cast<std::uint64_t>(fsize) - chosen->file_offset) {
+      ::close(fd);
+      error = "Engram GGUF tensor byte_size mismatch or overflow";
       return false;
     }
     row_dim_ = static_cast<std::uint32_t>(chosen->ne[0]);
-    row_bytes_ = (chosen->ne[0] / blk_elems) * blk_bytes;
-    n_rows_ = chosen->n_dims >= 2 ? chosen->ne[1] : 1;
-    for (std::uint32_t d = 2; d < chosen->n_dims; ++d)
-      n_rows_ *= chosen->ne[d];
+    row_bytes_ = computed_row_bytes;
+    n_rows_ = computed_rows;
     ggml_type_ = chosen->ggml_type;
     table_offset_ = chosen->file_offset;
-    table_bytes_ = chosen->byte_size;
+    table_bytes_ = computed_table_bytes;
+    file_size_ = static_cast<std::uint64_t>(fsize);
     is_gguf_backing_ = true;
   } else if (std::memcmp(magic, "LENGRAM1", 8) == 0) {
     if (fsize < kStandaloneHeaderSize) {
@@ -229,22 +290,34 @@ bool EngramOffloadStore::open(const std::filesystem::path &path,
     n_rows_ = get_u64(hdr.data(), 24);
     table_offset_ = get_u64(hdr.data(), 32);
     std::uint64_t blk_elems = 0, blk_bytes = 0;
-    if (version != 1 || n_rows_ == 0 || row_dim_ == 0 ||
+    if (version != 1 || !is_supported_engram_ggml_type(ggml_type_) ||
+        n_rows_ == 0 || row_dim_ == 0 || row_dim_ > kMaxEngramRowDim ||
         !linger::flash_moe::ggml_type_block_info(ggml_type_, blk_elems,
                                                  blk_bytes) ||
         row_dim_ % blk_elems != 0) {
       ::close(fd);
-      error = "invalid LENGRAM1 header metadata";
+      error = "invalid or unsupported LENGRAM1 header metadata";
       return false;
     }
-    row_bytes_ = (static_cast<std::uint64_t>(row_dim_) / blk_elems) * blk_bytes;
-    table_bytes_ = row_bytes_ * n_rows_;
-    if (table_offset_ < kStandaloneHeaderSize || table_offset_ > fsize ||
-        table_bytes_ > static_cast<std::uint64_t>(fsize) - table_offset_) {
+    if (!linger::flash_moe::checked_mul_u64(
+            static_cast<std::uint64_t>(row_dim_) / blk_elems, blk_bytes,
+            &row_bytes_) ||
+        row_bytes_ == 0) {
       ::close(fd);
-      error = "LENGRAM1 payload out of bounds";
+      error = "LENGRAM1 row_bytes overflow";
       return false;
     }
+    const std::uint64_t fsize_u64 = static_cast<std::uint64_t>(fsize);
+    if (table_offset_ < kStandaloneHeaderSize || table_offset_ > fsize_u64 ||
+        n_rows_ > (fsize_u64 - table_offset_) / row_bytes_ ||
+        !linger::flash_moe::checked_mul_u64(row_bytes_, n_rows_,
+                                            &table_bytes_) ||
+        table_bytes_ > fsize_u64 - table_offset_) {
+      ::close(fd);
+      error = "LENGRAM1 payload out of bounds or overflow";
+      return false;
+    }
+    file_size_ = fsize_u64;
     is_gguf_backing_ = false;
   } else {
     ::close(fd);
@@ -290,6 +363,7 @@ void EngramOffloadStore::close() {
   row_fifo_.clear();
   row_cache_.clear();
   row_cache_bytes_ = 0;
+  file_size_ = 0;
   open_ = false;
   using_mmap_ = false;
 }
@@ -333,16 +407,24 @@ void EngramOffloadStore::track_mmap_pages_locked(std::uint64_t byte_begin,
 bool EngramOffloadStore::read_raw_row_locked(
     std::uint64_t row_id, std::vector<std::uint8_t> &raw_out,
     std::string *error) {
-  if (!open_ || row_id >= n_rows_) {
+  if (!open_ || row_id >= n_rows_ || row_bytes_ == 0) {
     if (error)
       *error = "engram row_id out of range";
     return false;
   }
+  std::uint64_t rel_offset = 0;
+  std::uint64_t offset = 0;
+  if (!linger::flash_moe::checked_mul_u64(row_id, row_bytes_, &rel_offset) ||
+      !linger::flash_moe::checked_add_u64(table_offset_, rel_offset, &offset) ||
+      offset > file_size_ || row_bytes_ > file_size_ - offset) {
+    if (error)
+      *error = "engram row offset overflow or out of bounds";
+    return false;
+  }
   ++lookups_;
-  const std::uint64_t offset = table_offset_ + row_id * row_bytes_;
 
   if (using_mmap_ && mapped_ptr_ != nullptr) {
-    if (offset + row_bytes_ > mapped_len_) {
+    if (offset > mapped_len_ || row_bytes_ > mapped_len_ - offset) {
       if (error)
         *error = "engram mmap offset out of range";
       return false;
@@ -417,7 +499,7 @@ std::uint64_t EngramOffloadStore::hash_ngram_row(const std::uint32_t *tokens,
                                                  std::size_t token_count,
                                                  std::uint32_t layer_id,
                                                  std::uint64_t n_rows) {
-  if (n_rows == 0)
+  if (n_rows == 0 || tokens == nullptr || token_count == 0)
     return 0;
   std::uint64_t h = 1469598103934665603ull ^ (static_cast<std::uint64_t>(layer_id) * 0x9e3779b97f4a7c15ull);
   for (std::size_t i = 0; i < token_count; ++i) {
@@ -432,6 +514,11 @@ bool EngramOffloadStore::lookup_ngram(const std::uint32_t *tokens,
                                       std::uint32_t layer_id,
                                       std::vector<float> &out_f32,
                                       std::string *error) {
+  if (tokens == nullptr || token_count == 0) {
+    if (error)
+      *error = "engram lookup_ngram requires non-null, non-empty tokens";
+    return false;
+  }
   std::uint64_t rows = 0;
   {
     std::lock_guard lock(mu_);
@@ -497,16 +584,21 @@ bool EngramOffloadStore::write_standalone_table(
     std::uint32_t row_dim, std::uint32_t ggml_type,
     const std::uint8_t *raw_data, std::size_t raw_bytes, std::string &error) {
   std::uint64_t blk_elems = 0, blk_bytes = 0;
-  if (n_rows == 0 || row_dim == 0 ||
+  if (n_rows == 0 || row_dim == 0 || row_dim > kMaxEngramRowDim ||
+      !is_supported_engram_ggml_type(ggml_type) ||
       !linger::flash_moe::ggml_type_block_info(ggml_type, blk_elems,
                                                blk_bytes) ||
       row_dim % blk_elems != 0) {
-    error = "invalid standalone engram parameters";
+    error = "invalid or unsupported standalone engram parameters";
     return false;
   }
-  const std::uint64_t expected_bytes =
-      n_rows * ((static_cast<std::uint64_t>(row_dim) / blk_elems) * blk_bytes);
-  if (raw_bytes != expected_bytes) {
+  std::uint64_t row_bytes = 0;
+  std::uint64_t expected_bytes = 0;
+  if (!linger::flash_moe::checked_mul_u64(
+          static_cast<std::uint64_t>(row_dim) / blk_elems, blk_bytes,
+          &row_bytes) ||
+      !linger::flash_moe::checked_mul_u64(n_rows, row_bytes, &expected_bytes) ||
+      raw_bytes != expected_bytes) {
     error = "raw_bytes does not match n_rows * row_bytes";
     return false;
   }

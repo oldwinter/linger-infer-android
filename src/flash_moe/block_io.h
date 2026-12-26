@@ -102,6 +102,10 @@ public:
   // falling back to buffered preadv if unsupported by filesystem/platform.
   // Returns shard handle id >= 0 or -1 on error.
   int open_shard(const std::filesystem::path &path, std::string &error);
+  // Stops accepting new I/O, cancels queued unstarted jobs, joins all worker
+  // threads, and then closes all shard descriptors cleanly. Safe to call
+  // repeatedly.
+  void shutdown();
   void close_all();
 
   // Synchronous aligned scatter-gather read into dst (must be aligned for

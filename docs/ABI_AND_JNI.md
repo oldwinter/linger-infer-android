@@ -7,10 +7,15 @@ Every structure starts with `struct_size` and `abi_version`.
 
 - `LINGER_INFER_ENGINE_VERSION` is `"0.2.0"` and `LINGER_INFER_ABI_VERSION` is `2u`.
 - Every v1 struct prefix is preserved byte-for-byte with explicit `*_V1_MIN_SIZE`
-  and `*_V2_MIN_SIZE` macros (`*_MIN_SIZE` aliases remain valid for v1 callers).
+  and `*_V2_MIN_SIZE` macros. Canonical `*_MIN_SIZE` macros match ABI v2
+  (`*_V2_MIN_SIZE`) so callers passing `(MIN_SIZE, LINGER_INFER_ABI_VERSION)`
+  always succeed, while binary v1 callers pass `(*_V1_MIN_SIZE, 1)`.
 - The v0.2.0 engine accepts **both** `abi_version == 1` (`struct_size >= V1_MIN_SIZE`)
   and `abi_version == 2` (`struct_size >= V2_MIN_SIZE`) and rejects `abi_version == 0`,
   `abi_version > 2`, or undersized structs.
+- All C-ABI entry points guard handle lifetime with an RAII call counter and
+  catch C++ exceptions at the `extern "C"` boundary so no exception or UAF can
+  cross into C/JNI callers.
 - When a v1 caller invokes `linger_infer_load_model`, bytes past `V1_MIN_SIZE`
   (including v1 trailing alignment padding) are never read into v2 fields; v2
   runtime optimizations (`enable_les_prefetch`, `adaptive_io_throttle`,
@@ -47,19 +52,35 @@ Every structure starts with `struct_size` and `abi_version`.
    backgrounding to release unpinned cold expert slabs (`madvise(MADV_DONTNEED)`
    + `munmap`) and evict resident Engram pages in milliseconds without dropping
    KV cache or active sessions.
-6. `linger_infer_trim_memory` maps Android `ComponentCallbacks2` levels directly
-   to elastic expert slab parking (`RUNNING_MODERATE` 5 -> 25%, `RUNNING_LOW`
-   10 -> 50%, `RUNNING_CRITICAL` 15 / `UI_HIDDEN` 20 / `COMPLETE` 80 -> 100%
-   unpinned + Engram eviction + lazy `mmproj` release).
-7. Use `linger_infer_cancel(handle, request_seq)` to cancel only that request,
+6. `linger_infer_trim_memory` rejects negative levels (`-1`) and maps Android
+   `ComponentCallbacks2` levels directly to elastic expert slab parking
+   (`RUNNING_MODERATE` 5 -> 25%, `RUNNING_LOW` 10 -> 50%, `RUNNING_CRITICAL`
+   15 / `UI_HIDDEN` 20 / `COMPLETE` 80 -> 100% unpinned + Engram eviction +
+   lazy `mmproj` release), accumulating both Flash-MoE and Engram freed bytes
+   into `last_park_freed_mb`.
+7. Speculative decoding (`LINGER_SPECULATIVE_*`):
+   - **Qwen4 Native MTP**: captures the exact accepted token hidden row from the
+     target verify batch (`index = accepted_count`, never `-1` on partial
+     rejection) and synchronizes/rolls back `mtp_context` KV in `<= n_batch`
+     chunks.
+   - **External Autoregressive Draft**: synchronizes draft KV with rollback and
+     chunked prefill `<= n_batch` for prompts of any length.
+   - **DFlash / DFlash2 Feature-Conditioned Drafts**: explicitly detected via
+     `llama_model_dflash_variant` / `llama_model_target_layer_ids_n`; until
+     device-verified block-diffusion feature-tap execution is wired, the engine
+     falls back honestly to lossless N-gram (`spec:ngram(dflash2_deferred)`)
+     rather than feeding unconditioned tokens into a DFlash2 graph.
+8. Use `linger_infer_cancel(handle, request_seq)` to cancel only that request,
    then unload and destroy.
 
 ### Model Anti-Footgun Guards
 
 - `Spark-X2.6` (`spark2_5`): disables thinking strictly via `enable_thinking=false`
   when `thinking_effort == LINGER_THINKING_NONE` (never emits `reasoning_effort=none`).
-- `Qwen4`: forbids `temperature <= 0.0` — clamped to `0.6` for chat/default and
-  `0.4` when `thinking_effort == LINGER_THINKING_LOW`.
+- `Qwen4`: forbids `temperature <= 0.0` — clamped strictly for Qwen4 families to
+  `0.6` for chat/default and `0.4` when `thinking_effort == LINGER_THINKING_LOW`.
+  Non-Qwen4 models (`MiniCPM5`, `Spark-X2.6`, generic) preserve `temperature == 0.0`
+  for deterministic greedy decoding.
 
 ## JNI (`dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative`)
 

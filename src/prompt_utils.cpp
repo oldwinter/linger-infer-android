@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -216,14 +217,16 @@ bool is_spark25_family(std::string_view family_hint) {
 float resolve_effective_temperature(std::string_view family_hint,
                                     LingerThinkingEffort thinking_effort,
                                     float requested_temperature) {
-  float temp = requested_temperature;
-  if (is_qwen4_family(family_hint) && temp <= 0.0f) {
+  const float safe_temp =
+      (std::isfinite(requested_temperature) && requested_temperature >= 0.0f)
+          ? requested_temperature
+          : 0.0f;
+  // Qwen4 anti-collapse guard applies strictly to Qwen4 families; other model
+  // families (MiniCPM5, Spark-X2.6, generic) keep 0.0f for greedy decoding.
+  if (is_qwen4_family(family_hint) && safe_temp <= 0.0f) {
     return thinking_effort == LINGER_THINKING_LOW ? 0.4f : 0.6f;
   }
-  if (temp <= 0.0f) {
-    return 0.6f;
-  }
-  return temp;
+  return safe_temp;
 }
 
 std::string apply_model_prompt_guards(std::string_view family_hint,

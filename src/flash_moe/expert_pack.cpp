@@ -1,8 +1,10 @@
 #include "flash_moe/expert_pack.h"
+#include "flash_moe/checked_math.h"
 #include "flash_moe/gguf_reader.h"
 #include "flash_moe/sha256.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -154,10 +156,25 @@ std::string json_escape(const std::string &s) {
 bool is_safe_relative_filename(const std::string &name) {
   if (name.empty() || name[0] == '/' || name[0] == '\\')
     return false;
-  if (name.find("..") != std::string::npos ||
+  if (name.find('\0') != std::string::npos ||
+      name.find("..") != std::string::npos ||
       name.find('/') != std::string::npos ||
       name.find('\\') != std::string::npos)
     return false;
+  return true;
+}
+
+bool parse_bounded_u32(const std::string &digits, std::uint32_t max_exclusive,
+                       std::uint32_t &out) {
+  if (digits.empty())
+    return false;
+  std::uint64_t parsed = 0;
+  const auto *begin = digits.data();
+  const auto *end = digits.data() + digits.size();
+  const auto res = std::from_chars(begin, end, parsed);
+  if (res.ec != std::errc{} || res.ptr != end || parsed >= max_exclusive)
+    return false;
+  out = static_cast<std::uint32_t>(parsed);
   return true;
 }
 
@@ -474,6 +491,8 @@ bool read_file_slice(const fs::path &path, std::uint64_t offset,
 bool verify_shard_file(const fs::path &shard_path,
                        const std::string &expected_file_sha256,
                        std::uint32_t expected_alignment,
+                       std::uint32_t expected_n_layers,
+                       std::uint32_t expected_n_experts,
                        LfmeShardInfo &out_shard, std::string &error,
                        bool verify_payload_sha256) {
   std::error_code ec;
@@ -511,14 +530,31 @@ bool verify_shard_file(const fs::path &shard_path,
     error = "LFME alignment mismatch in " + shard_path.filename().string();
     return false;
   }
-  if (header.n_slots > 1000000ull ||
+  if (header.n_layers == 0 || header.n_layers > kMaxLfmeLayers ||
+      header.n_experts_per_layer == 0 ||
+      header.n_experts_per_layer > kMaxLfmeExpertsPerLayer) {
+    error = "LFME header dimensions out of bounds in " +
+            shard_path.filename().string();
+    return false;
+  }
+  if ((expected_n_layers != 0 && header.n_layers != expected_n_layers) ||
+      (expected_n_experts != 0 &&
+       header.n_experts_per_layer != expected_n_experts)) {
+    error = "LFME shard header disagrees with manifest dimensions in " +
+            shard_path.filename().string();
+    return false;
+  }
+  if (header.n_slots > kMaxLfmeTotalSlots ||
       header.data_start_offset % header.page_alignment != 0 ||
       header.data_start_offset > fsize) {
     error = "LFME header bounds invalid in " + shard_path.filename().string();
     return false;
   }
-  const std::uint64_t table_bytes = header.n_slots * kLfmeSlotEntryBytes;
-  if (kLfmeHeaderBytes + table_bytes > header.data_start_offset) {
+  std::uint64_t table_bytes = 0;
+  std::uint64_t table_end = 0;
+  if (!checked_mul_u64(header.n_slots, kLfmeSlotEntryBytes, &table_bytes) ||
+      !checked_add_u64(kLfmeHeaderBytes, table_bytes, &table_end) ||
+      table_end > header.data_start_offset) {
     error = "LFME slot table overlaps data region";
     return false;
   }
@@ -550,7 +586,9 @@ bool verify_shard_file(const fs::path &shard_path,
   for (std::uint64_t i = 0; i < header.n_slots; ++i) {
     const LfmeSlotEntry s =
         deserialize_slot(table_raw.data() + i * kLfmeSlotEntryBytes);
-    if (s.file_offset < header.data_start_offset ||
+    if (s.layer_id >= header.n_layers ||
+        s.expert_id >= header.n_experts_per_layer ||
+        s.file_offset < header.data_start_offset ||
         s.file_offset % header.page_alignment != 0 ||
         s.aligned_bytes == 0 || s.aligned_bytes % header.page_alignment != 0 ||
         s.payload_bytes > s.aligned_bytes || s.file_offset > fsize ||
@@ -608,8 +646,11 @@ bool write_lfme_pack_from_slots(
     error = "alignment must be 4096 or 16384";
     return false;
   }
-  if (slots.empty() || n_layers == 0 || n_experts_per_layer == 0) {
-    error = "expert slot list is empty";
+  if (slots.empty() || n_layers == 0 || n_layers > kMaxLfmeLayers ||
+      n_experts_per_layer == 0 ||
+      n_experts_per_layer > kMaxLfmeExpertsPerLayer ||
+      slots.size() > kMaxLfmeTotalSlots) {
+    error = "expert slot list or dimensions out of bounds";
     return false;
   }
   std::error_code ec;
@@ -742,8 +783,15 @@ bool repack_gguf_experts_to_lfme(const std::vector<fs::path> &gguf_inputs,
     for (const auto &t : g.tensors) {
       std::smatch m;
       if (std::regex_match(t.name, m, kStackedRe) && t.n_dims == 3) {
-        const std::uint32_t layer =
-            static_cast<std::uint32_t>(std::stoul(m[1].str()));
+        std::uint32_t layer = 0;
+        if (!parse_bounded_u32(m[1].str(), kMaxLfmeLayers, layer)) {
+          error = "invalid or out-of-range layer index in tensor: " + t.name;
+          return false;
+        }
+        if (t.ne[2] == 0 || t.ne[2] > kMaxLfmeExpertsPerLayer) {
+          error = "expert count out of range in tensor: " + t.name;
+          return false;
+        }
         const std::string kind = m[2].str();
         auto &entry = stacked_layers[layer];
         entry.stacked = true;
@@ -754,20 +802,26 @@ bool repack_gguf_experts_to_lfme(const std::vector<fs::path> &gguf_inputs,
         else
           entry.down = &t;
         max_layer = std::max(max_layer, layer + 1);
-        max_experts =
-            std::max<std::uint32_t>(max_experts, static_cast<std::uint32_t>(t.ne[2]));
+        max_experts = std::max<std::uint32_t>(
+            max_experts, static_cast<std::uint32_t>(t.ne[2]));
         if (detected_quant == 0)
           detected_quant = t.ggml_type;
         if (kind == "gate") {
-          detected_hidden = static_cast<std::uint32_t>(t.ne[0]);
-          detected_ffn = static_cast<std::uint32_t>(t.ne[1]);
+          detected_hidden = static_cast<std::uint32_t>(
+              std::min<std::uint64_t>(t.ne[0], UINT32_MAX));
+          detected_ffn = static_cast<std::uint32_t>(
+              std::min<std::uint64_t>(t.ne[1], UINT32_MAX));
         }
       } else if (std::regex_match(t.name, m, kSplitRe) && t.n_dims == 2) {
-        const std::uint32_t layer =
-            static_cast<std::uint32_t>(std::stoul(m[1].str()));
+        std::uint32_t layer = 0;
+        std::uint32_t expert = 0;
+        if (!parse_bounded_u32(m[1].str(), kMaxLfmeLayers, layer) ||
+            !parse_bounded_u32(m[3].str(), kMaxLfmeExpertsPerLayer, expert)) {
+          error =
+              "invalid or out-of-range layer/expert index in tensor: " + t.name;
+          return false;
+        }
         const std::string kind = m[2].str();
-        const std::uint32_t expert =
-            static_cast<std::uint32_t>(std::stoul(m[3].str()));
         auto &entry = split_slots[{layer, expert}];
         if (kind == "gate")
           entry.gate = &t;
@@ -780,8 +834,10 @@ bool repack_gguf_experts_to_lfme(const std::vector<fs::path> &gguf_inputs,
         if (detected_quant == 0)
           detected_quant = t.ggml_type;
         if (kind == "gate") {
-          detected_hidden = static_cast<std::uint32_t>(t.ne[0]);
-          detected_ffn = static_cast<std::uint32_t>(t.ne[1]);
+          detected_hidden = static_cast<std::uint32_t>(
+              std::min<std::uint64_t>(t.ne[0], UINT32_MAX));
+          detected_ffn = static_cast<std::uint32_t>(
+              std::min<std::uint64_t>(t.ne[1], UINT32_MAX));
         }
       }
     }
@@ -876,9 +932,11 @@ bool load_and_verify_lfme_pack(const fs::path &pack_dir,
       version != kLfmeVersion ||
       !JsonExtract::find_u64(text, "alignment", alignment) ||
       !valid_alignment(static_cast<std::uint32_t>(alignment)) ||
-      !JsonExtract::find_u64(text, "n_layers", n_layers) ||
-      !JsonExtract::find_u64(text, "n_experts_per_layer", n_experts)) {
-    error = "invalid experts_manifest.json header";
+      !JsonExtract::find_u64(text, "n_layers", n_layers) || n_layers == 0 ||
+      n_layers > kMaxLfmeLayers ||
+      !JsonExtract::find_u64(text, "n_experts_per_layer", n_experts) ||
+      n_experts == 0 || n_experts > kMaxLfmeExpertsPerLayer) {
+    error = "invalid or out-of-bounds experts_manifest.json header";
     return false;
   }
   JsonExtract::find_string(text, "model_fingerprint",
@@ -902,10 +960,15 @@ bool load_and_verify_lfme_pack(const fs::path &pack_dir,
     return false;
   }
   std::size_t scan = shards_pos;
+  std::uint64_t total_slots = 0;
   while (true) {
     const auto file_pos = text.find("\"file\"", scan);
     if (file_pos == std::string::npos)
       break;
+    if (out_manifest.shards.size() >= kMaxLfmeShards) {
+      error = "experts_manifest.json exceeds maximum shard count";
+      return false;
+    }
     const auto next_file_pos = text.find("\"file\"", file_pos + 6);
     const std::string slice =
         text.substr(file_pos, next_file_pos == std::string::npos
@@ -929,12 +992,18 @@ bool load_and_verify_lfme_pack(const fs::path &pack_dir,
 
     LfmeShardInfo shard{};
     if (!verify_shard_file(pack_dir / filename, sha_hex,
-                           out_manifest.alignment, shard, error,
+                           out_manifest.alignment, out_manifest.n_layers,
+                           out_manifest.n_experts_per_layer, shard, error,
                            verify_payload_sha256)) {
       return false;
     }
     if (shard.file_size != expected_size) {
       error = "shard size mismatch for " + filename;
+      return false;
+    }
+    if (!checked_add_u64(total_slots, shard.slots.size(), &total_slots) ||
+        total_slots > kMaxLfmeTotalSlots) {
+      error = "LFME pack exceeds maximum total slot count";
       return false;
     }
     shard.layer_begin = static_cast<std::uint32_t>(layer_begin);

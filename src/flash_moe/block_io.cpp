@@ -390,17 +390,50 @@ BlockIoEngine::BlockIoEngine(const BlockIoConfig &cfg) : cfg_(cfg) {
   }
 }
 
-BlockIoEngine::~BlockIoEngine() {
+BlockIoEngine::~BlockIoEngine() { shutdown(); }
+
+void BlockIoEngine::shutdown() {
+  std::vector<IoJob> cancelled;
   {
     std::lock_guard lock(queue_mu_);
     stop_ = true;
+    while (!queue_.empty()) {
+      cancelled.push_back(std::move(const_cast<IoJob &>(queue_.top())));
+      queue_.pop();
+    }
   }
   queue_cv_.notify_all();
+
+  for (auto &job : cancelled) {
+    if (job.priority == IoPriority::Prefetch) {
+      inflight_prefetches_.fetch_sub(1, std::memory_order_relaxed);
+    }
+    if (job.completion)
+      job.completion(false);
+    if (job.promise)
+      job.promise->set_value(false);
+  }
+
   for (auto &t : workers_) {
     if (t.joinable())
       t.join();
   }
-  close_all();
+  workers_.clear();
+
+  // Only close shard fds AFTER all worker threads have exited.
+  std::lock_guard lock(fd_mu_);
+  for (auto &s : shards_) {
+    if (s.direct_fd >= 0) {
+      ::close(s.direct_fd);
+      s.direct_fd = -1;
+    }
+    if (s.buffered_fd >= 0) {
+      ::close(s.buffered_fd);
+      s.buffered_fd = -1;
+    }
+  }
+  shards_.clear();
+  any_direct_active_.store(false);
 }
 
 int BlockIoEngine::open_shard(const std::filesystem::path &path,
@@ -449,21 +482,7 @@ int BlockIoEngine::open_shard(const std::filesystem::path &path,
   return handle;
 }
 
-void BlockIoEngine::close_all() {
-  std::lock_guard lock(fd_mu_);
-  for (auto &s : shards_) {
-    if (s.direct_fd >= 0) {
-      ::close(s.direct_fd);
-      s.direct_fd = -1;
-    }
-    if (s.buffered_fd >= 0) {
-      ::close(s.buffered_fd);
-      s.buffered_fd = -1;
-    }
-  }
-  shards_.clear();
-  any_direct_active_.store(false);
-}
+void BlockIoEngine::close_all() { shutdown(); }
 
 bool BlockIoEngine::read_via_preadv(int fd, std::uint64_t offset, void *dst,
                                     std::size_t length, bool direct_mode,

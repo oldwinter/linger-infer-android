@@ -92,6 +92,7 @@ private:
   std::size_t mapped_len_ = 0;
 
   std::uint64_t table_offset_ = 0;
+  std::uint64_t file_size_ = 0;
   std::uint64_t n_rows_ = 0;
   std::uint32_t row_dim_ = 0;
   std::uint32_t ggml_type_ = 0;

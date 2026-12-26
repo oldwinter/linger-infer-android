@@ -14,6 +14,9 @@ struct SpeculativeCapabilities {
   bool has_mtp_heads = false;
   bool has_draft_model = false;
   bool is_dflash2_draft = false;
+  // True when a loaded DFlash/DFlash2 draft requires target-layer feature
+  // injection that is deferred to lossless N-gram fallback.
+  bool dflash2_requires_feature_tap = false;
 };
 
 struct SpeculativeStats {
@@ -32,10 +35,52 @@ struct VerifyStepResult {
   std::size_t accepted_count = 0;
 };
 
+struct KvSyncChunk {
+  std::size_t start_pos = 0;
+  std::size_t count = 0;
+};
+
+struct DraftKvSyncPlan {
+  std::size_t common_prefix = 0;
+  bool needs_rollback = false;
+  std::vector<KvSyncChunk> chunks;
+};
+
+// Computes exact KV rollback position and chunked decode slices (each count <=
+// max_batch_tokens) to bring a draft/MTP KV cache matching `cached_kv` in sync
+// with `target_history` without ever exceeding `n_batch`.
+DraftKvSyncPlan
+plan_chunked_kv_sync(const std::vector<std::int32_t> &cached_kv,
+                     const std::vector<std::int32_t> &target_history,
+                     std::size_t max_batch_tokens);
+
+// Tracks accepted target hidden state and KV rollback/seed positions for Qwen4
+// native MTP drafting so partial rejection never reads a rejected draft row.
+struct MtpDraftState {
+  std::vector<float> accepted_hidden;
+  std::vector<std::int32_t> mtp_kv_tokens;
+  std::size_t n_embd_nextn = 0;
+  bool has_valid_hidden = false;
+
+  void reset(std::size_t embd_dim = 0);
+
+  // For a verify batch [previous, d_0, ..., d_{K-1}], index `accepted_count`
+  // is the exact last accepted token (0 if all drafts rejected, K if all
+  // drafts accepted). For single-token decode, index is 0.
+  static std::int32_t
+  accepted_verify_batch_index(std::size_t accepted_count) noexcept {
+    return static_cast<std::int32_t>(accepted_count);
+  }
+
+  void capture_hidden(const float *hidden_row, std::size_t dim);
+  DraftKvSyncPlan plan_kv_sync(const std::vector<std::int32_t> &history,
+                               std::size_t max_batch_tokens) const;
+};
+
 const char *speculative_mode_name(LingerSpeculativeMode mode);
 
 // Resolves requested mode against actual loaded capabilities:
-// AUTO selects MTP -> Draft/DFlash2 (if loaded) -> N-gram.
+// AUTO selects MTP -> Draft/DFlash2 (if executable) -> N-gram.
 // MTP falls back cleanly to N-gram if MTP heads are absent.
 LingerSpeculativeMode
 resolve_speculative_mode(LingerSpeculativeMode requested,
@@ -67,11 +112,15 @@ public:
 
   SpeculativeDecoder() = default;
 
+  // Unconditionally clears any previously attached draft_provider_ so model
+  // reloads can never invoke stale pointers.
   void configure(LingerSpeculativeMode requested_mode,
                  const SpeculativeCapabilities &caps,
                  std::size_t max_draft_tokens = 4);
 
+  void reset();
   void set_draft_provider(DraftFn fn) { draft_provider_ = std::move(fn); }
+  bool has_draft_provider() const { return static_cast<bool>(draft_provider_); }
 
   void reset_stats();
 

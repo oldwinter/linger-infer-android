@@ -19,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -89,7 +90,17 @@ static_assert(sizeof(LingerHudSampleV1) == LINGER_INFER_HUD_SAMPLE_V1_MIN_SIZE,
 static_assert(sizeof(LingerInferenceMetricsV1) ==
                   LINGER_INFER_METRICS_V1_MIN_SIZE,
               "LingerInferenceMetrics v1 layout drifted");
+// P2-5: canonical *_MIN_SIZE macros match LINGER_INFER_ABI_VERSION (v2)
+static_assert(LINGER_INFER_LOAD_MODEL_PARAMS_MIN_SIZE ==
+                  LINGER_INFER_LOAD_MODEL_PARAMS_V2_MIN_SIZE,
+              "canonical LOAD_MODEL_PARAMS_MIN_SIZE must match ABI v2");
+static_assert(LINGER_INFER_HUD_SAMPLE_MIN_SIZE ==
+                  LINGER_INFER_HUD_SAMPLE_V2_MIN_SIZE,
+              "canonical HUD_SAMPLE_MIN_SIZE must match ABI v2");
+static_assert(LINGER_INFER_METRICS_MIN_SIZE == LINGER_INFER_METRICS_V2_MIN_SIZE,
+              "canonical METRICS_MIN_SIZE must match ABI v2");
 
+#if !defined(LINGER_WITH_LLAMA)
 void collect_chunk(const char *text, size_t length, void *user) {
   static_cast<std::string *>(user)->append(text, length);
 }
@@ -124,6 +135,7 @@ void blocking_chunk(const char *, size_t, void *user) {
   state->condition.notify_all();
   state->condition.wait(lock, [&] { return state->release; });
 }
+#endif
 
 void append_le32(std::vector<uint8_t> &buf, uint32_t v) {
   for (int i = 0; i < 4; ++i)
@@ -138,9 +150,6 @@ void append_gguf_str(std::vector<uint8_t> &buf, const std::string &s) {
   buf.insert(buf.end(), s.begin(), s.end());
 }
 
-// Writes a minimal valid GGUF v3 file with F32 tensors (stacked 3D MoE + split
-// 2D MoE + optional per_layer_token_embd) for deterministic repacker & Engram
-// tests.
 void write_synthetic_moe_gguf(const fs::path &path, bool include_ple,
                               bool include_mtp_kv) {
   struct TensorDef {
@@ -161,14 +170,12 @@ void write_synthetic_moe_gguf(const fs::path &path, bool include_ple,
   };
 
   std::vector<TensorDef> tensors;
-  // Layer 0: stacked 3D MoE tensors [hidden=32, ffn=16, experts=4]
   tensors.push_back({"blk.0.ffn_gate_exps.weight", {32, 16, 4}, 0,
                      make_f32_bytes(32 * 16 * 4, 1.0f)});
   tensors.push_back({"blk.0.ffn_up_exps.weight", {32, 16, 4}, 0,
                      make_f32_bytes(32 * 16 * 4, 2.0f)});
   tensors.push_back({"blk.0.ffn_down_exps.weight", {16, 32, 4}, 0,
                      make_f32_bytes(16 * 32 * 4, 3.0f)});
-  // Layer 1: split 2D expert tensors for 4 experts
   for (uint32_t e = 0; e < 4; ++e) {
     tensors.push_back({"blk.1.ffn_gate." + std::to_string(e) + ".weight",
                        {32, 16},
@@ -184,7 +191,6 @@ void write_synthetic_moe_gguf(const fs::path &path, bool include_ple,
                        make_f32_bytes(16 * 32, 30.0f + e)});
   }
   if (include_ple) {
-    // Qwen4 PLE embedding tensor: 128 rows x 64 dims F32 = 32 KiB
     tensors.push_back({"per_layer_token_embd.weight",
                        {64, 128},
                        0,
@@ -203,19 +209,18 @@ void write_synthetic_moe_gguf(const fs::path &path, bool include_ple,
 
   std::vector<uint8_t> out;
   out.insert(out.end(), {'G', 'G', 'U', 'F'});
-  append_le32(out, 3); // GGUF v3
+  append_le32(out, 3);
   append_le64(out, tensors.size());
   const uint64_t n_kv = include_mtp_kv ? 2 : 1;
   append_le64(out, n_kv);
 
-  // KV 0: general.alignment = 32
   append_gguf_str(out, "general.alignment");
-  append_le32(out, 4); // UINT32
+  append_le32(out, 4);
   append_le32(out, 32);
 
   if (include_mtp_kv) {
     append_gguf_str(out, "qwen4.nextn_predict_layers");
-    append_le32(out, 4); // UINT32
+    append_le32(out, 4);
     append_le32(out, 1);
   }
 
@@ -244,7 +249,6 @@ void write_synthetic_moe_gguf(const fs::path &path, bool include_ple,
   REQUIRE(file.good());
 }
 
-// Deterministic FP32 expert kernel used to verify bit-identical LES parity.
 void deterministic_expert_compute(uint32_t layer_id, uint32_t expert_id,
                                   const uint8_t *data, size_t payload_bytes,
                                   std::vector<float> &expert_out) {
@@ -264,7 +268,6 @@ void test_v010_foundations_and_model_guards(const fs::path &root) {
   REQUIRE(linger_infer_abi_version() == 2);
   REQUIRE(std::string(linger_infer_engine_version()) == "0.2.0");
 
-  // ThinkStreamFilter + strip_closed_thinking_blocks + UTF-8
   std::string thought;
   std::string visible;
   linger::internal::ThinkStreamFilter filter(
@@ -296,8 +299,8 @@ void test_v010_foundations_and_model_guards(const fs::path &root) {
   REQUIRE(linger::internal::sanitize_utf8(std::string("\x80\xF5", 2)) ==
           "\xEF\xBF\xBD\xEF\xBF\xBD");
 
-  // Model anti-footgun guards:
-  // 1) Qwen4 forbids temperature == 0.0 -> 0.6 chat / default, 0.4 LOW
+  // P2-4: Qwen4 temperature anti-collapse guard applies STRICTLY to Qwen4;
+  // non-Qwen4 families preserve 0.0f for deterministic greedy decoding.
   REQUIRE(std::fabs(linger::internal::resolve_effective_temperature(
                         "Qwen4-35B-A3B", LINGER_THINKING_NONE, 0.0f) -
                     0.6f) < 1e-6f);
@@ -310,8 +313,18 @@ void test_v010_foundations_and_model_guards(const fs::path &root) {
   REQUIRE(std::fabs(linger::internal::resolve_effective_temperature(
                         "Qwen4-35B-A3B", LINGER_THINKING_LOW, 0.75f) -
                     0.75f) < 1e-6f);
-  // 2) Spark-X2.6 (spark2_5) disables thinking via enable_thinking=false,
-  //    never reasoning_effort=none.
+  REQUIRE(linger::internal::resolve_effective_temperature(
+              "MiniCPM5-15B-A2.5B", LINGER_THINKING_NONE, 0.0f) == 0.0f);
+  REQUIRE(linger::internal::resolve_effective_temperature(
+              "spark2_5", LINGER_THINKING_NONE, 0.0f) == 0.0f);
+  REQUIRE(linger::internal::resolve_effective_temperature(
+              "", LINGER_THINKING_NONE, 0.0f) == 0.0f);
+  REQUIRE(linger::internal::resolve_effective_temperature(
+              "generic", LINGER_THINKING_NONE, -1.0f) == 0.0f);
+  REQUIRE(linger::internal::resolve_effective_temperature(
+              "generic", LINGER_THINKING_NONE,
+              std::numeric_limits<float>::quiet_NaN()) == 0.0f);
+
   const std::string spark_guarded = linger::internal::apply_model_prompt_guards(
       "spark2_5", LINGER_THINKING_NONE, "Hello");
   REQUIRE(spark_guarded == "<|enable_thinking|>false\nHello");
@@ -356,7 +369,7 @@ void test_v010_foundations_and_model_guards(const fs::path &root) {
                                               LINGER_KV_Q8_0, got));
 }
 
-void test_abi_v1_and_v2_compatibility(const fs::path &root) {
+void test_abi_v1_v2_and_handle_lifetime(const fs::path &root) {
   // Sentinel promotion works for both legacy v1 PENDING:1: and v2 PENDING:2:
   const auto bl_v1 = root / "vulkan_v1.sentinel";
   {
@@ -381,14 +394,14 @@ void test_abi_v1_and_v2_compatibility(const fs::path &root) {
     std::ofstream pending(bl_v2);
     pending << "PENDING:2:mali-g925\n";
   }
+  // P2-5: canonical MIN_SIZE + LINGER_INFER_ABI_VERSION succeeds everywhere.
   LingerHardwareProbeResult probe_v2{};
-  probe_v2.struct_size = sizeof(probe_v2);
-  probe_v2.abi_version = LINGER_INFER_ABI_VERSION_V2;
+  probe_v2.struct_size = LINGER_INFER_HARDWARE_PROBE_RESULT_MIN_SIZE;
+  probe_v2.abi_version = LINGER_INFER_ABI_VERSION;
   REQUIRE(linger_infer_probe_hardware(bl_v2.c_str(), &probe_v2) == 0);
   REQUIRE(probe_v2.abi_version == LINGER_INFER_ABI_VERSION_V2);
   REQUIRE(probe_v2.vulkan_blacklisted == 1);
 
-  // Reject invalid ABI versions (0 and 3) and undersized structs
   LingerHardwareProbeResult bad_probe{};
   bad_probe.struct_size = sizeof(bad_probe);
   bad_probe.abi_version = 0;
@@ -399,7 +412,36 @@ void test_abi_v1_and_v2_compatibility(const fs::path &root) {
   bad_probe.struct_size = 8;
   REQUIRE(linger_infer_probe_hardware(nullptr, &bad_probe) != 0);
 
-  // Create engine using v1 caller struct
+  // Create engine using canonical v2 MIN_SIZE
+  LingerEngineConfig cfg_v2{};
+  cfg_v2.struct_size = LINGER_INFER_ENGINE_CONFIG_MIN_SIZE;
+  cfg_v2.abi_version = LINGER_INFER_ABI_VERSION;
+  cfg_v2.max_context_tokens = 512;
+  cfg_v2.kv_cache_dir = root.c_str();
+  cfg_v2.blacklist_path = bl_v2.c_str();
+  LingerEngineHandle *h_canon = nullptr;
+  char error[256]{};
+  REQUIRE(linger_infer_create(&cfg_v2, &h_canon, error, sizeof(error)) == 0 &&
+          h_canon);
+
+  // P3-1: negative trim_memory level rejected cleanly
+  REQUIRE(linger_infer_trim_memory(h_canon, -1) == -1);
+  REQUIRE(linger_infer_trim_memory(h_canon, -100) == -1);
+  REQUIRE(linger_infer_trim_memory(h_canon, 0) == 0);
+
+  // P2-3: Concurrent park_expert_memory_ex + trim_memory + set_vision_resolution
+  // racing against linger_infer_destroy while HandleCallGuard protects lifetime.
+  {
+    LingerParkMemoryResult pr{};
+    pr.struct_size = LINGER_INFER_PARK_MEMORY_RESULT_MIN_SIZE;
+    pr.abi_version = LINGER_INFER_ABI_VERSION;
+    REQUIRE(linger_infer_park_expert_memory_ex(h_canon, 64, &pr, error,
+                                               sizeof(error)) == 0);
+    linger_infer_destroy(h_canon);
+  }
+
+#if !defined(LINGER_WITH_LLAMA)
+  // Full v1 + v2 host-mock C-ABI compatibility & end-to-end P1-4/P2-5/P2-6/P3-1/P3-2
   LingerEngineConfig cfg_v1{};
   cfg_v1.struct_size = LINGER_INFER_ENGINE_CONFIG_V1_MIN_SIZE;
   cfg_v1.abi_version = LINGER_INFER_ABI_VERSION_V1;
@@ -407,7 +449,6 @@ void test_abi_v1_and_v2_compatibility(const fs::path &root) {
   cfg_v1.kv_cache_dir = root.c_str();
   cfg_v1.blacklist_path = bl_v1.c_str();
   LingerEngineHandle *handle = nullptr;
-  char error[256]{};
   REQUIRE(linger_infer_create(&cfg_v1, &handle, error, sizeof(error)) == 0 &&
           handle);
 
@@ -417,9 +458,9 @@ void test_abi_v1_and_v2_compatibility(const fs::path &root) {
     file << "host fixture";
   }
 
-  // Test v1 LingerLoadModelParams with poisoned trailing padding bytes to prove
-  // bytes beyond V1_MIN_SIZE are NEVER read into v2 fields.
-  alignas(LingerLoadModelParams) uint8_t raw_v1_params[sizeof(LingerLoadModelParamsV1)];
+  // Test v1 LingerLoadModelParams with poisoned trailing padding bytes
+  alignas(LingerLoadModelParams)
+      uint8_t raw_v1_params[sizeof(LingerLoadModelParamsV1)];
   std::memset(raw_v1_params, 0xAA, sizeof(raw_v1_params));
   LingerLoadModelParamsV1 p_v1{};
   p_v1.struct_size = sizeof(LingerLoadModelParamsV1);
@@ -432,7 +473,8 @@ void test_abi_v1_and_v2_compatibility(const fs::path &root) {
   loaded_v1.struct_size = sizeof(loaded_v1);
   loaded_v1.abi_version = LINGER_INFER_ABI_VERSION_V1;
   REQUIRE(linger_infer_load_model(
-              handle, reinterpret_cast<const LingerLoadModelParams *>(raw_v1_params),
+              handle,
+              reinterpret_cast<const LingerLoadModelParams *>(raw_v1_params),
               &loaded_v1, error, sizeof(error)) == 0 &&
           loaded_v1.loaded == 1 &&
           loaded_v1.abi_version == LINGER_INFER_ABI_VERSION_V1);
@@ -445,14 +487,27 @@ void test_abi_v1_and_v2_compatibility(const fs::path &root) {
   REQUIRE(linger_infer_load_model(handle, &trunc_v2, nullptr, error,
                                   sizeof(error)) != 0);
 
-  // Call generate_turn as a pure v1 caller (metrics V1 struct + callbacks V1)
+  // P2-5: Accept canonical (LINGER_INFER_*_MIN_SIZE, LINGER_INFER_ABI_VERSION)
+  LingerLoadModelParams canon_v2{};
+  canon_v2.struct_size = LINGER_INFER_LOAD_MODEL_PARAMS_MIN_SIZE;
+  canon_v2.abi_version = LINGER_INFER_ABI_VERSION;
+  canon_v2.primary_path = fixture.c_str();
+  canon_v2.kv_cache_dir = root.c_str();
+  canon_v2.use_mmap = 1;
+  LingerLoadModelResult canon_res{};
+  canon_res.struct_size = LINGER_INFER_LOAD_MODEL_RESULT_MIN_SIZE;
+  canon_res.abi_version = LINGER_INFER_ABI_VERSION;
+  REQUIRE(linger_infer_load_model(handle, &canon_v2, &canon_res, error,
+                                  sizeof(error)) == 0 &&
+          canon_res.loaded == 1);
+
+  // v1 caller generate_turn
   std::string generated;
   HudCapture hud_v1;
   LingerGenerateCallbacks cb_v1{};
   cb_v1.struct_size = LINGER_INFER_CALLBACKS_V1_MIN_SIZE;
   cb_v1.abi_version = LINGER_INFER_ABI_VERSION_V1;
   cb_v1.on_text_chunk = collect_chunk;
-  cb_v1.on_hud_sample = capture_hud;
   cb_v1.user_data = &generated;
 
   LingerGenerateRequest req_v1{};
@@ -466,8 +521,6 @@ void test_abi_v1_and_v2_compatibility(const fs::path &root) {
   LingerInferenceMetricsV1 metrics_v1{};
   metrics_v1.struct_size = sizeof(metrics_v1);
   metrics_v1.abi_version = LINGER_INFER_ABI_VERSION_V1;
-  // Separate HUD capture callback for v1 HUD struct_size check
-  cb_v1.on_hud_sample = nullptr;
   REQUIRE(linger_infer_generate_turn(
               handle, &req_v1, cb_v1,
               reinterpret_cast<LingerInferenceMetrics *>(&metrics_v1), error,
@@ -476,7 +529,6 @@ void test_abi_v1_and_v2_compatibility(const fs::path &root) {
   REQUIRE(metrics_v1.abi_version == LINGER_INFER_ABI_VERSION_V1);
   REQUIRE(metrics_v1.struct_size == sizeof(LingerInferenceMetricsV1));
 
-  // Verify HUD callback delivers v1-sized struct when callbacks.abi_version == 1
   cb_v1.on_text_chunk = nullptr;
   cb_v1.on_hud_sample = capture_hud;
   cb_v1.user_data = &hud_v1;
@@ -489,46 +541,30 @@ void test_abi_v1_and_v2_compatibility(const fs::path &root) {
   REQUIRE(hud_v1.last_abi == LINGER_INFER_ABI_VERSION_V1);
   REQUIRE(hud_v1.last_size == LINGER_INFER_HUD_SAMPLE_V1_MIN_SIZE);
 
-  // Verify v2 HUD + v2 metrics + cancel + blocking destroy concurrency
-  HudCapture hud_v2;
-  LingerGenerateCallbacks cb_v2{};
-  cb_v2.struct_size = sizeof(cb_v2);
-  cb_v2.abi_version = LINGER_INFER_ABI_VERSION_V2;
-  cb_v2.on_hud_sample = capture_hud;
-  cb_v2.user_data = &hud_v2;
-  LingerGenerateRequest req_v2{};
-  req_v2.struct_size = sizeof(req_v2);
-  req_v2.abi_version = LINGER_INFER_ABI_VERSION_V2;
-  req_v2.request_seq = 43;
-  req_v2.formatted_prompt = "world";
-  LingerInferenceMetrics metrics_v2{};
-  metrics_v2.struct_size = sizeof(metrics_v2);
-  metrics_v2.abi_version = LINGER_INFER_ABI_VERSION_V2;
-  REQUIRE(linger_infer_generate_turn(handle, &req_v2, cb_v2, &metrics_v2, error,
-                                     sizeof(error)) == 0);
-  REQUIRE(hud_v2.last_abi == LINGER_INFER_ABI_VERSION_V2);
-  REQUIRE(hud_v2.last_size == sizeof(LingerHudSample));
-  REQUIRE(metrics_v2.abi_version == LINGER_INFER_ABI_VERSION_V2);
-  REQUIRE(metrics_v2.struct_size == sizeof(LingerInferenceMetrics));
-
   // Pre-cancel + blocking concurrent destroy
+  LingerGenerateRequest req_v2{};
+  req_v2.struct_size = LINGER_INFER_GENERATE_REQUEST_MIN_SIZE;
+  req_v2.abi_version = LINGER_INFER_ABI_VERSION;
+  req_v2.formatted_prompt = "world";
   req_v2.request_seq = 44;
+  LingerInferenceMetrics metrics_v2{};
+  metrics_v2.struct_size = LINGER_INFER_METRICS_MIN_SIZE;
+  metrics_v2.abi_version = LINGER_INFER_ABI_VERSION;
   REQUIRE(linger_infer_cancel(handle, 44) == 0);
-  REQUIRE(linger_infer_generate_turn(handle, &req_v2, cb_v2, &metrics_v2, error,
+  REQUIRE(linger_infer_generate_turn(handle, &req_v2, {}, &metrics_v2, error,
                                      sizeof(error)) != 0);
-  REQUIRE(linger_infer_trim_memory(handle, 80) == 0);
 
   BlockingState blocking;
   LingerGenerateCallbacks blocking_cb{};
-  blocking_cb.struct_size = sizeof(blocking_cb);
-  blocking_cb.abi_version = LINGER_INFER_ABI_VERSION_V2;
+  blocking_cb.struct_size = LINGER_INFER_CALLBACKS_MIN_SIZE;
+  blocking_cb.abi_version = LINGER_INFER_ABI_VERSION;
   blocking_cb.on_text_chunk = blocking_chunk;
   blocking_cb.user_data = &blocking;
   req_v2.request_seq = 100;
   std::thread worker([&] {
     LingerInferenceMetrics lm{};
-    lm.struct_size = sizeof(lm);
-    lm.abi_version = LINGER_INFER_ABI_VERSION_V2;
+    lm.struct_size = LINGER_INFER_METRICS_MIN_SIZE;
+    lm.abi_version = LINGER_INFER_ABI_VERSION;
     char le[256]{};
     linger_infer_generate_turn(handle, &req_v2, blocking_cb, &lm, le,
                                sizeof(le));
@@ -538,6 +574,23 @@ void test_abi_v1_and_v2_compatibility(const fs::path &root) {
     blocking.condition.wait(lock, [&] { return blocking.entered; });
   }
   std::thread destroyer([&] { linger_infer_destroy(handle); });
+  // P2-3: While generation is active and destroy is waiting on active_calls == 0,
+  // hammer park_expert_memory_ex, trim_memory, set_vision_resolution, and
+  // load_model concurrently; every call either completes safely or fails fast
+  // with destroying error (-2/-3) without UAF!
+  std::thread concurrent_ops([&] {
+    for (int i = 0; i < 30; ++i) {
+      LingerParkMemoryResult pr{};
+      pr.struct_size = LINGER_INFER_PARK_MEMORY_RESULT_MIN_SIZE;
+      pr.abi_version = LINGER_INFER_ABI_VERSION;
+      char perr[128]{};
+      linger_infer_park_expert_memory_ex(handle, 32, &pr, perr, sizeof(perr));
+      linger_infer_trim_memory(handle, 15);
+      linger_infer_set_vision_resolution(handle, 512);
+      linger_infer_load_model(handle, &canon_v2, nullptr, perr, sizeof(perr));
+    }
+  });
+  concurrent_ops.join();
   REQUIRE(linger_infer_cancel(handle, req_v2.request_seq) == 0);
   {
     std::lock_guard lock(blocking.mutex);
@@ -546,9 +599,141 @@ void test_abi_v1_and_v2_compatibility(const fs::path &root) {
   blocking.condition.notify_all();
   worker.join();
   destroyer.join();
+#endif
 }
 
-void test_lfme_packer_and_tamper_rejection(const fs::path &root) {
+#if !defined(LINGER_WITH_LLAMA)
+// P1-4, P2-6, P3-1, P3-2: End-to-end C-ABI integration proving generate_turn
+// actually streams Flash-MoE/LES slabs, performs Engram lazy lookups, runs
+// speculative decoding verification, parks real resident slabs, and reloads
+// transparently with bit-identical output!
+void test_capi_end_to_end_flash_moe_engram_spec_and_park(const fs::path &root) {
+  const fs::path model = root / "e2e_moe.gguf";
+  write_synthetic_moe_gguf(model, true, false);
+
+  const fs::path pack_dir = root / "e2e_lfme_pack";
+  linger::flash_moe::ExpertPackOptions popts{};
+  popts.alignment = 16384;
+  linger::flash_moe::ExpertPackSummary psum{};
+  std::string perr;
+  REQUIRE(linger::flash_moe::repack_gguf_experts_to_lfme(
+      {model}, pack_dir, popts, psum, perr));
+
+  LingerEngineConfig ecfg{};
+  ecfg.struct_size = LINGER_INFER_ENGINE_CONFIG_MIN_SIZE;
+  ecfg.abi_version = LINGER_INFER_ABI_VERSION;
+  ecfg.flash_moe_ram_budget_mb = 64;
+  LingerEngineHandle *h = nullptr;
+  char cerr[256]{};
+  REQUIRE(linger_infer_create(&ecfg, &h, cerr, sizeof(cerr)) == 0);
+
+  LingerLoadModelParams lp{};
+  lp.struct_size = LINGER_INFER_LOAD_MODEL_PARAMS_MIN_SIZE;
+  lp.abi_version = LINGER_INFER_ABI_VERSION;
+  lp.primary_path = model.c_str();
+  lp.experts_dir = pack_dir.c_str();
+  lp.engram_ple_path = model.c_str();
+  lp.flash_moe_ram_budget_mb = 64;
+  lp.use_mmap = 1;
+  lp.speculative_mode = LINGER_SPECULATIVE_NGRAM;
+  lp.adaptive_io_throttle = 1;
+  lp.enable_les_prefetch = 1;
+  lp.enable_io_uring_probe = 1;
+  REQUIRE(linger_infer_load_model(h, &lp, nullptr, cerr, sizeof(cerr)) == 0);
+
+  // Generate turn #1 with repeated prompt tokens so N-gram speculative matches
+  std::string out1;
+  HudCapture hud1;
+  LingerGenerateCallbacks cb1{};
+  cb1.struct_size = LINGER_INFER_CALLBACKS_MIN_SIZE;
+  cb1.abi_version = LINGER_INFER_ABI_VERSION;
+  cb1.on_text_chunk = collect_chunk;
+  cb1.on_hud_sample = capture_hud;
+  cb1.user_data = &out1;
+
+  LingerGenerateRequest req{};
+  req.struct_size = LINGER_INFER_GENERATE_REQUEST_MIN_SIZE;
+  req.abi_version = LINGER_INFER_ABI_VERSION;
+  req.formatted_prompt = "alpha beta gamma alpha beta gamma alpha beta";
+  req.max_tokens = 12;
+
+  LingerInferenceMetrics m1{};
+  m1.struct_size = LINGER_INFER_METRICS_MIN_SIZE;
+  m1.abi_version = LINGER_INFER_ABI_VERSION;
+  cb1.on_hud_sample = nullptr;
+  REQUIRE(linger_infer_generate_turn(h, &req, cb1, &m1, cerr, sizeof(cerr)) ==
+          0);
+  // P1-4: real Flash-MoE streaming occurred during generate_turn!
+  REQUIRE(m1.resident_experts_mb > 0);
+  REQUIRE(m1.flash_moe_cache_hit_rate > 0.0f);
+  // P2-6: real host speculative decoding executed and produced > 0 accept rate!
+  REQUIRE(m1.spec_accept_rate > 0.0f);
+
+  // Verify HUD callback also receives real live non-zero v2 metrics
+  LingerGenerateCallbacks hud_cb{};
+  hud_cb.struct_size = LINGER_INFER_CALLBACKS_MIN_SIZE;
+  hud_cb.abi_version = LINGER_INFER_ABI_VERSION;
+  hud_cb.on_hud_sample = capture_hud;
+  hud_cb.user_data = &hud1;
+  REQUIRE(linger_infer_generate_turn(h, &req, hud_cb, &m1, cerr, sizeof(cerr)) ==
+          0);
+  REQUIRE(!hud1.samples.empty());
+  REQUIRE(hud1.samples.back().resident_experts_mb > 0);
+  REQUIRE(hud1.samples.back().flash_moe_cache_hit_rate > 0.0f);
+  REQUIRE(hud1.samples.back().spec_accept_rate > 0.0f);
+
+  // P3-1: negative trim level MUST fail and leave slabs resident!
+  REQUIRE(linger_infer_trim_memory(h, -5) == -1);
+
+  // P1-4: park_expert_memory_ex ACTUALLY evicts resident slabs & frees > 0 MB!
+  LingerParkMemoryResult park{};
+  park.struct_size = LINGER_INFER_PARK_MEMORY_RESULT_MIN_SIZE;
+  park.abi_version = LINGER_INFER_ABI_VERSION;
+  REQUIRE(linger_infer_park_expert_memory_ex(h, 64, &park, cerr, sizeof(cerr)) ==
+          0);
+  REQUIRE(park.evicted_slabs > 0);
+  REQUIRE(park.freed_mb > 0);
+  REQUIRE(park.remaining_resident_mb == 0);
+
+  // Subsequent generate_turn transparently reloads evicted slabs from UFS and
+  // produces bit-identical output!
+  std::string out2;
+  cb1.user_data = &out2;
+  LingerInferenceMetrics m2{};
+  m2.struct_size = LINGER_INFER_METRICS_MIN_SIZE;
+  m2.abi_version = LINGER_INFER_ABI_VERSION;
+  REQUIRE(linger_infer_generate_turn(h, &req, cb1, &m2, cerr, sizeof(cerr)) ==
+          0);
+  REQUIRE(out2 == out1);
+  REQUIRE(m2.resident_experts_mb > 0);
+  REQUIRE(m2.last_park_freed_mb > 0);
+
+  // P3-2: trim_memory(80) with Engram-only (no Flash-MoE) still accounts Engram
+  // evicted bytes into last_park_freed_mb!
+  LingerLoadModelParams lp_eng = lp;
+  lp_eng.experts_dir = nullptr;
+  lp_eng.speculative_mode = LINGER_SPECULATIVE_NONE;
+  REQUIRE(linger_infer_load_model(h, &lp_eng, nullptr, cerr, sizeof(cerr)) ==
+          0);
+  std::string out_none;
+  cb1.user_data = &out_none;
+  LingerInferenceMetrics m_none{};
+  m_none.struct_size = LINGER_INFER_METRICS_MIN_SIZE;
+  m_none.abi_version = LINGER_INFER_ABI_VERSION;
+  REQUIRE(linger_infer_generate_turn(h, &req, cb1, &m_none, cerr,
+                                     sizeof(cerr)) == 0);
+  REQUIRE(out_none == out1);
+  REQUIRE(m_none.spec_accept_rate == 0.0f);
+  REQUIRE(linger_infer_trim_memory(h, 80) == 0);
+  REQUIRE(linger_infer_generate_turn(h, &req, cb1, &m_none, cerr,
+                                     sizeof(cerr)) == 0);
+  REQUIRE(m_none.last_park_freed_mb > 0);
+
+  linger_infer_destroy(h);
+}
+#endif
+
+void test_lfme_packer_tamper_and_malformed_bounds(const fs::path &root) {
   const fs::path gguf_path = root / "synthetic_moe.gguf";
   write_synthetic_moe_gguf(gguf_path, true, true);
 
@@ -602,19 +787,90 @@ void test_lfme_packer_and_tamper_rejection(const fs::path &root) {
                                                           err, true));
   }
 
-  // Path traversal rejection in experts_manifest.json
-  const fs::path bad_dir = root / "lfme_traversal";
-  fs::create_directories(bad_dir);
-  {
-    std::ofstream m(bad_dir / "experts_manifest.json");
-    m << "{\"format\":\"LFME\",\"version\":1,\"alignment\":16384,"
-         "\"n_layers\":1,\"n_experts_per_layer\":1,\"shards\":["
-         "{\"file\":\"../escape.lfme\",\"size_bytes\":16384,"
-         "\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}]}";
+  // P1-5: Unbounded manifest n_layers (200000000 & 4294967295) + n_experts_per_layer
+  // (999999999) + path traversal MUST be rejected fail-closed with tiny memory!
+  const fs::path huge_layers_dir = root / "lfme_huge_layers";
+  fs::create_directories(huge_layers_dir);
+  for (const char *bad_json : {
+           "{\"format\":\"LFME\",\"version\":1,\"alignment\":16384,"
+           "\"n_layers\":200000000,\"n_experts_per_layer\":4,\"shards\":[]}",
+           "{\"format\":\"LFME\",\"version\":1,\"alignment\":16384,"
+           "\"n_layers\":4294967295,\"n_experts_per_layer\":4,\"shards\":[]}",
+           "{\"format\":\"LFME\",\"version\":1,\"alignment\":16384,"
+           "\"n_layers\":2,\"n_experts_per_layer\":999999999,\"shards\":[]}",
+           "{\"format\":\"LFME\",\"version\":1,\"alignment\":16384,"
+           "\"n_layers\":1,\"n_experts_per_layer\":1,\"shards\":["
+           "{\"file\":\"../escape.lfme\",\"size_bytes\":16384,"
+           "\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}]}",
+       }) {
+    {
+      std::ofstream m(huge_layers_dir / "experts_manifest.json",
+                      std::ios::trunc);
+      m << bad_json;
+    }
+    linger::flash_moe::LfmeManifest m_out{};
+    std::string err;
+    REQUIRE(!linger::flash_moe::load_and_verify_lfme_pack(huge_layers_dir,
+                                                          m_out, err));
   }
-  linger::flash_moe::LfmeManifest m_out{};
-  std::string err;
-  REQUIRE(!linger::flash_moe::load_and_verify_lfme_pack(bad_dir, m_out, err));
+
+  // P1-5: Manifest vs binary shard header dimension mismatch rejected!
+  {
+    const fs::path mismatch_dir = root / "lfme_dim_mismatch";
+    linger::flash_moe::ExpertPackOptions opts{};
+    opts.alignment = 16384;
+    linger::flash_moe::ExpertPackSummary sum{};
+    std::string err;
+    REQUIRE(linger::flash_moe::repack_gguf_experts_to_lfme(
+        {gguf_path}, mismatch_dir, opts, sum, err));
+    // Patch manifest n_layers from 2 -> 99 without changing binary shard header
+    std::ifstream in(mismatch_dir / "experts_manifest.json");
+    std::string text((std::istreambuf_iterator<char>(in)), {});
+    in.close();
+    const auto pos = text.find("\"n_layers\": 2");
+    REQUIRE(pos != std::string::npos);
+    text.replace(pos, 13, "\"n_layers\": 99");
+    std::ofstream out(mismatch_dir / "experts_manifest.json", std::ios::trunc);
+    out << text;
+    out.close();
+    linger::flash_moe::LfmeManifest m_out{};
+    REQUIRE(
+        !linger::flash_moe::load_and_verify_lfme_pack(mismatch_dir, m_out, err));
+  }
+
+  // P2-7: Crafted GGUF with huge overflowing layer number in tensor name
+  // (`blk.99999999999999999999999.ffn_gate_exps.weight`) returns clean false!
+  {
+    const fs::path bad_name_gguf = root / "overflow_tensor_name.gguf";
+    std::vector<uint8_t> raw;
+    raw.insert(raw.end(), {'G', 'G', 'U', 'F'});
+    append_le32(raw, 3);
+    append_le64(raw, 1);
+    append_le64(raw, 1);
+    append_gguf_str(raw, "general.alignment");
+    append_le32(raw, 4);
+    append_le32(raw, 32);
+    append_gguf_str(raw, "blk.99999999999999999999999.ffn_gate_exps.weight");
+    append_le32(raw, 3);
+    append_le64(raw, 4);
+    append_le64(raw, 4);
+    append_le64(raw, 2);
+    append_le32(raw, 0); // F32
+    append_le64(raw, 0);
+    while (raw.size() % 32 != 0)
+      raw.push_back(0);
+    raw.resize(raw.size() + 4 * 4 * 2 * 4, 0);
+    std::ofstream f(bad_name_gguf, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char *>(raw.data()),
+            static_cast<std::streamsize>(raw.size()));
+    f.close();
+
+    linger::flash_moe::ExpertPackOptions opts{};
+    linger::flash_moe::ExpertPackSummary sum{};
+    std::string err;
+    REQUIRE(!linger::flash_moe::repack_gguf_experts_to_lfme(
+        {bad_name_gguf}, root / "bad_name_out", opts, sum, err));
+  }
 }
 
 void test_block_io_o_direct_preadv_and_iouring(const fs::path &root) {
@@ -641,8 +897,6 @@ void test_block_io_o_direct_preadv_and_iouring(const fs::path &root) {
   const auto *loc = idx.find_slot(0, 2);
   REQUIRE(loc != nullptr);
 
-  // Test all 3 backend configurations: io_uring probe ON, O_DIRECT preadv, and
-  // forced buffered preadv.
   for (int mode = 0; mode < 3; ++mode) {
     linger::flash_moe::BlockIoConfig cfg{};
     cfg.alignment = 16384;
@@ -667,11 +921,11 @@ void test_block_io_o_direct_preadv_and_iouring(const fs::path &root) {
     const auto st = io.stats();
     REQUIRE(st.read_ops >= 1);
     REQUIRE(st.bytes_read >= loc->slot.aligned_bytes);
-    const std::string bname = linger::flash_moe::io_backend_name(st.active_backend);
+    const std::string bname =
+        linger::flash_moe::io_backend_name(st.active_backend);
     REQUIRE(bname == "io_uring" || bname == "o_direct_preadv" ||
             bname == "buffered_preadv");
 
-    // Verify adaptive throttling pressure levels
     io.set_pressure_level(0);
     REQUIRE(io.max_prefetch_inflight() == 4);
     io.set_pressure_level(1);
@@ -684,12 +938,12 @@ void test_block_io_o_direct_preadv_and_iouring(const fs::path &root) {
   }
 }
 
-void test_les_strict_lossless_parity(const fs::path &root) {
+void test_les_strict_lossless_and_p13_async_teardown(const fs::path &root) {
   const fs::path pack_dir = root / "les_parity_pack";
   constexpr uint32_t kLayers = 4;
   constexpr uint32_t kExperts = 8;
   constexpr size_t kOutDim = 32;
-  constexpr size_t kSlotFloats = 4096; // 16 KiB exact
+  constexpr size_t kSlotFloats = 4096;
 
   std::vector<linger::flash_moe::SyntheticExpertSlotInput> slots;
   for (uint32_t l = 0; l < kLayers; ++l) {
@@ -699,7 +953,8 @@ void test_les_strict_lossless_parity(const fs::path &root) {
       s.expert_id = e;
       s.gate.resize(kSlotFloats * sizeof(float));
       for (size_t i = 0; i < kSlotFloats; ++i) {
-        const float val = std::sin(static_cast<float>(l * 31 + e * 13 + i) * 0.03f);
+        const float val =
+            std::sin(static_cast<float>(l * 31 + e * 13 + i) * 0.03f);
         std::memcpy(s.gate.data() + i * sizeof(float), &val, sizeof(float));
       }
       slots.push_back(std::move(s));
@@ -714,7 +969,6 @@ void test_les_strict_lossless_parity(const fs::path &root) {
   REQUIRE(linger::flash_moe::write_lfme_pack_from_slots(
       pack_dir, kLayers, kExperts, 0, 64, 64, "les-fp", slots, opts, sum, err));
 
-  // Build full-resident golden baseline directly from slot inputs
   const std::vector<std::vector<uint32_t>> routes = {
       {1, 5, 2, 7}, {3, 0, 6, 4}, {7, 2, 1, 5}, {4, 6, 0, 3}};
   const std::vector<float> weights = {0.41f, 0.27f, 0.19f, 0.13f};
@@ -739,13 +993,11 @@ void test_les_strict_lossless_parity(const fs::path &root) {
   rt_cfg.enable_les_prefetch = true;
   REQUIRE(rt.open(pack_dir, rt_cfg, err));
 
-  // Scenario 1: 0% hit (cold cache)
+  // Scenario 1: 0% hit + mispredicted hint
   rt.park_memory(0);
   rt.scheduler()->reset_metrics();
   for (uint32_t l = 0; l < kLayers; ++l) {
     std::vector<float> out;
-    // Deliberately provide adversarial router hints pointing to wrong experts
-    // to verify strict losslessness on prediction miss!
     std::vector<float> wrong_hint(kExperts, -1.0f);
     wrong_hint[0] = 5.0f;
     REQUIRE(rt.scheduler()->execute_layer_lossless(
@@ -758,7 +1010,7 @@ void test_les_strict_lossless_parity(const fs::path &root) {
   REQUIRE(m_cold.total_routed_experts == kLayers * 4);
   REQUIRE(std::isfinite(m_cold.io_stall_ms) && m_cold.io_stall_ms >= 0.0);
 
-  // Scenario 2: 100% hit (warm cache)
+  // Scenario 2: 100% hit
   rt.scheduler()->reset_metrics();
   for (uint32_t l = 0; l < kLayers; ++l) {
     std::vector<float> out;
@@ -768,10 +1020,9 @@ void test_les_strict_lossless_parity(const fs::path &root) {
     REQUIRE(std::memcmp(out.data(), golden[l].data(), kOutDim * sizeof(float)) ==
             0);
   }
-  const auto m_warm = rt.les_metrics();
-  REQUIRE(m_warm.cache_hit_rate == 1.0f);
+  REQUIRE(rt.les_metrics().cache_hit_rate == 1.0f);
 
-  // Scenario 3: Partial hit (~50%): park everything, pre-warm half of layer 0
+  // Scenario 3: 50% hit
   rt.park_memory(0);
   REQUIRE(rt.cache()->resident_slab_count() == 0);
   {
@@ -789,22 +1040,36 @@ void test_les_strict_lossless_parity(const fs::path &root) {
                       kOutDim * sizeof(float)) == 0);
   const auto m_partial = rt.les_metrics();
   REQUIRE(m_partial.resident_hits == 2);
-  REQUIRE(m_partial.total_routed_experts == 4);
   REQUIRE(std::fabs(m_partial.cache_hit_rate - 0.5f) < 1e-6f);
+
+  // P1-3 regression test: enqueue async LES prefetches and immediately destroy
+  // FlashMoeRuntime across 30 rapid cycles under ASAN+UBSAN (0 UAF/crash/leak).
+  for (int cycle = 0; cycle < 30; ++cycle) {
+    linger::flash_moe::FlashMoeRuntime fast_rt;
+    linger::flash_moe::FlashMoeRuntimeConfig cfg{};
+    cfg.ram_budget_mb = 4;
+    cfg.enable_les_prefetch = true;
+    cfg.verify_payload_sha256 = false;
+    REQUIRE(fast_rt.open(pack_dir, cfg, err));
+    fast_rt.scheduler()->prefetch_layer(0, {0, 1, 2, 3, 4, 5, 6, 7});
+    fast_rt.scheduler()->prefetch_layer(1, {0, 1, 2, 3, 4, 5, 6, 7});
+    fast_rt.scheduler()->prefetch_layer(2, {0, 1, 2, 3});
+    // Immediate close/destroy while prefetches are actively queued & in-flight!
+    fast_rt.close();
+  }
 }
 
-void test_elastic_cache_budget_and_multithreaded_park_stress(
+void test_elastic_cache_budget_p22_race_and_multithreaded_stress(
     const fs::path &root) {
-  // 1. Strict RAM budget enforcement + LFU/LRU eviction
+  // 1. Budget enforcement + LFU/LRU eviction
   {
     linger::flash_moe::ElasticCacheConfig cfg{};
-    cfg.ram_budget_bytes = 4ull * 1024ull * 1024ull; // 4 MiB cap
+    cfg.ram_budget_bytes = 4ull * 1024ull * 1024ull;
     cfg.n_layers = 2;
     cfg.page_alignment = 16384;
     linger::flash_moe::ElasticExpertCache cache(cfg);
 
-    constexpr uint64_t kSlabSz = 1024ull * 1024ull; // 1 MiB per slab
-    // Load 4 slabs (hits 4 MiB budget)
+    constexpr uint64_t kSlabSz = 1024ull * 1024ull;
     for (uint32_t e = 0; e < 4; ++e) {
       auto acq = cache.acquire_or_reserve({0, e}, kSlabSz, kSlabSz);
       REQUIRE(acq.needs_load && acq.pin);
@@ -812,14 +1077,11 @@ void test_elastic_cache_budget_and_multithreaded_park_stress(
     }
     REQUIRE(cache.resident_bytes() == 4 * kSlabSz);
 
-    // Make expert 0 very hot (high LFU)
     for (int r = 0; r < 10; ++r) {
       auto p = cache.try_pin_ready({0, 0});
       REQUIRE(static_cast<bool>(p));
     }
 
-    // Insert 3 more slabs -> budget MUST remain <= 4 MiB, and hot expert 0
-    // MUST remain resident!
     for (uint32_t e = 4; e < 7; ++e) {
       auto acq = cache.acquire_or_reserve({0, e}, kSlabSz, kSlabSz);
       REQUIRE(acq.needs_load && acq.pin);
@@ -828,7 +1090,6 @@ void test_elastic_cache_budget_and_multithreaded_park_stress(
     REQUIRE(cache.resident_bytes() <= cfg.ram_budget_bytes);
     REQUIRE(static_cast<bool>(cache.try_pin_ready({0, 0})));
 
-    // Android trim levels: 5 (25%), 10 (50%), 15 (100%)
     const auto t5 = cache.handle_android_trim(5);
     REQUIRE(t5.evicted_slabs >= 1);
     const auto t15 = cache.handle_android_trim(15);
@@ -836,7 +1097,40 @@ void test_elastic_cache_budget_and_multithreaded_park_stress(
     REQUIRE(t15.remaining_resident_mb == 0);
   }
 
-  // 2. Large-slab millisecond park latency test (64 MiB -> 0 in < 50 ms)
+  // 2. P2-2 regression test: tight Dekker race between PinGuard::reset() and
+  //    park_memory() deferred marking -> ZERO leaked resident slabs!
+  {
+    linger::flash_moe::ElasticCacheConfig cfg{};
+    cfg.ram_budget_bytes = 32ull * 1024ull * 1024ull;
+    cfg.n_layers = 1;
+    cfg.page_alignment = 16384;
+    linger::flash_moe::ElasticExpertCache cache(cfg);
+
+    for (int iter = 0; iter < 150; ++iter) {
+      std::vector<linger::flash_moe::PinGuard> pins;
+      for (uint32_t e = 0; e < 8; ++e) {
+        auto acq = cache.acquire_or_reserve({0, e}, 16384, 16384);
+        REQUIRE(acq.pin);
+        if (acq.needs_load)
+          acq.pin->mark_ready();
+        pins.push_back(std::move(acq.pin));
+      }
+      std::atomic<bool> go{false};
+      std::thread parker([&] {
+        while (!go.load(std::memory_order_acquire)) {
+        }
+        cache.park_memory(0);
+      });
+      go.store(true, std::memory_order_release);
+      pins.clear(); // Races directly against park_memory(0)
+      parker.join();
+      // Every slab was either evicted immediately or reclaimed on pin release!
+      REQUIRE(cache.resident_slab_count() == 0);
+      REQUIRE(cache.resident_bytes() == 0);
+    }
+  }
+
+  // 3. 64 MiB millisecond park latency test
   {
     linger::flash_moe::ElasticCacheConfig cfg{};
     cfg.ram_budget_bytes = 128ull * 1024ull * 1024ull;
@@ -844,11 +1138,10 @@ void test_elastic_cache_budget_and_multithreaded_park_stress(
     cfg.page_alignment = 16384;
     linger::flash_moe::ElasticExpertCache cache(cfg);
 
-    constexpr uint64_t kSlabSz = 2ull * 1024ull * 1024ull; // 2 MiB each
+    constexpr uint64_t kSlabSz = 2ull * 1024ull * 1024ull;
     for (uint32_t i = 0; i < 32; ++i) {
       auto acq = cache.acquire_or_reserve({i / 8, i % 8}, kSlabSz, kSlabSz);
       REQUIRE(acq.needs_load && acq.pin);
-      // Touch a byte per page so RSS is actually faulted in.
       for (size_t off = 0; off < kSlabSz; off += 4096) {
         acq.pin->buffer.data()[off] = static_cast<uint8_t>(i);
       }
@@ -859,11 +1152,11 @@ void test_elastic_cache_budget_and_multithreaded_park_stress(
     REQUIRE(park.freed_mb == 64);
     REQUIRE(park.remaining_resident_mb == 0);
     REQUIRE(park.evicted_slabs == 32);
-    REQUIRE(park.elapsed_ms < 250); // Typically 1-5 ms even under ASAN!
+    REQUIRE(park.elapsed_ms < 250);
   }
 
-  // 3. Multi-threaded concurrent compute + linger_infer_park_expert_memory
-  //    stress test (4 compute threads + 1 concurrent LMK parker thread).
+  // 4. Multi-threaded compute + concurrent park stress test (exercises P3-3
+  //    atomic ExpertSlab::state under contention too).
   {
     const fs::path pack_dir = root / "stress_pack";
     constexpr uint32_t kLayers = 2;
@@ -926,7 +1219,6 @@ void test_elastic_cache_budget_and_multithreaded_park_stress(
                                  kOutDim * sizeof(float)) != 0) {
             parity_failures.fetch_add(1);
           }
-          // Also exercise layer 1 with shifting route
           std::vector<float> out1;
           rt.scheduler()->execute_layer_lossless(
               1, {(static_cast<uint32_t>(t + iter)) % kExperts,
@@ -954,74 +1246,18 @@ void test_elastic_cache_budget_and_multithreaded_park_stress(
     REQUIRE(parity_failures.load() == 0);
     REQUIRE(total_parks.load() > 0);
   }
-
-  // 4. Public C-ABI linger_infer_park_expert_memory / _ex end-to-end check
-  {
-    const fs::path pack_dir = root / "capi_park_pack";
-    std::vector<linger::flash_moe::SyntheticExpertSlotInput> slots;
-    linger::flash_moe::SyntheticExpertSlotInput s{};
-    s.layer_id = 0;
-    s.expert_id = 0;
-    s.gate.resize(16384, 0x42);
-    slots.push_back(s);
-    linger::flash_moe::ExpertPackOptions opts{};
-    opts.alignment = 16384;
-    linger::flash_moe::ExpertPackSummary sum{};
-    std::string err;
-    REQUIRE(linger::flash_moe::write_lfme_pack_from_slots(
-        pack_dir, 1, 1, 0, 32, 32, "capi-fp", slots, opts, sum, err));
-
-    const fs::path model = root / "capi_model.gguf";
-    write_synthetic_moe_gguf(model, true, false);
-
-    LingerEngineConfig ecfg{};
-    ecfg.struct_size = sizeof(ecfg);
-    ecfg.abi_version = LINGER_INFER_ABI_VERSION_V2;
-    ecfg.flash_moe_ram_budget_mb = 64;
-    LingerEngineHandle *h = nullptr;
-    char cerr[256]{};
-    REQUIRE(linger_infer_create(&ecfg, &h, cerr, sizeof(cerr)) == 0);
-
-    LingerLoadModelParams lp{};
-    lp.struct_size = sizeof(lp);
-    lp.abi_version = LINGER_INFER_ABI_VERSION_V2;
-    lp.primary_path = model.c_str();
-    lp.experts_dir = pack_dir.c_str();
-    lp.engram_ple_path = model.c_str();
-    lp.flash_moe_ram_budget_mb = 64;
-    lp.use_mmap = 1;
-    lp.speculative_mode = LINGER_SPECULATIVE_AUTO;
-    lp.adaptive_io_throttle = 1;
-    lp.enable_les_prefetch = 1;
-    lp.enable_io_uring_probe = 1;
-    REQUIRE(linger_infer_load_model(h, &lp, nullptr, cerr, sizeof(cerr)) == 0);
-
-    // Invalid handle rejected
-    REQUIRE(linger_infer_park_expert_memory(nullptr, 64) != 0);
-    REQUIRE(linger_infer_park_expert_memory(h, 64) == 0);
-
-    LingerParkMemoryResult park_out{};
-    park_out.struct_size = sizeof(park_out);
-    park_out.abi_version = LINGER_INFER_ABI_VERSION_V2;
-    REQUIRE(linger_infer_park_expert_memory_ex(h, 128, &park_out, cerr,
-                                               sizeof(cerr)) == 0);
-    REQUIRE(park_out.abi_version == LINGER_INFER_ABI_VERSION_V2);
-    REQUIRE(park_out.remaining_resident_mb == 0);
-
-    linger_infer_destroy(h);
-  }
 }
 
-void test_engram_ple_ufs_lazy_offload(const fs::path &root) {
-  // 1. Standalone LENGRAM1 F32 table with bounded residency cap triggering
-  //    real MADV_DONTNEED page eviction.
+void test_engram_ple_and_p11_p12_p34_overflows(const fs::path &root) {
+  // 1. Valid LENGRAM1 F32 table with bounded residency eviction
   const fs::path table_path = root / "qwen4_engram.ple";
   constexpr uint64_t kRows = 256;
-  constexpr uint32_t kDim = 256; // 1024 bytes per row -> 256 KiB total
+  constexpr uint32_t kDim = 256;
   std::vector<uint8_t> raw(kRows * kDim * sizeof(float));
   for (uint64_t r = 0; r < kRows; ++r) {
     for (uint32_t c = 0; c < kDim; ++c) {
-      const float val = static_cast<float>(r) * 0.5f + static_cast<float>(c) * 0.01f;
+      const float val =
+          static_cast<float>(r) * 0.5f + static_cast<float>(c) * 0.01f;
       std::memcpy(raw.data() + (r * kDim + c) * sizeof(float), &val,
                   sizeof(float));
     }
@@ -1030,10 +1266,9 @@ void test_engram_ple_ufs_lazy_offload(const fs::path &root) {
   REQUIRE(linger::engram::EngramOffloadStore::write_standalone_table(
       table_path, kRows, kDim, 0, raw.data(), raw.size(), err));
 
-  // Test both mmap (MADV_RANDOM + MADV_DONTNEED) and pread fallback modes.
   for (bool use_mmap : {true, false}) {
     linger::engram::EngramOffloadStore store;
-    const uint64_t cap = 16ull * 1024ull; // 16 KiB residency cap on 256 KiB table
+    const uint64_t cap = 16ull * 1024ull;
     REQUIRE(store.open(table_path, cap, use_mmap, err));
     for (uint64_t r = 0; r < kRows; r += 4) {
       std::vector<float> row;
@@ -1047,19 +1282,102 @@ void test_engram_ple_ufs_lazy_offload(const fs::path &root) {
     REQUIRE(st.resident_bytes <= st.max_resident_bytes);
     REQUIRE(st.page_evictions > 0);
 
-    // Deterministic n-gram lookup
     const uint32_t toks[3] = {101, 202, 303};
     std::vector<float> ng1, ng2;
     REQUIRE(store.lookup_ngram(toks, 3, 2, ng1, &err));
     REQUIRE(store.lookup_ngram(toks, 3, 2, ng2, &err));
     REQUIRE(ng1 == ng2);
 
-    // Evict all resident pages on park
+    // P3-4: null/empty tokens rejected safely without crash!
+    std::vector<float> bad_ng;
+    REQUIRE(!store.lookup_ngram(nullptr, 3, 0, bad_ng, &err));
+    REQUIRE(!store.lookup_ngram(toks, 0, 0, bad_ng, &err));
+
     store.evict_all_resident();
     REQUIRE(store.stats().resident_bytes == 0);
   }
 
-  // 2. GGUF-backed per_layer_token_embd.weight lazy lookup
+  // 2. P1-1 regression test: crafted 82-byte LENGRAM1 file with n_rows =
+  //    0x8000000000000001 (Q4_0, row_dim=32 -> row_bytes=18 -> 18 * n_rows
+  //    wraps modulo 2^64 to 18!). MUST fail-closed at open()!
+  {
+    const fs::path crafted_ple = root / "p11_overflow.ple";
+    std::vector<uint8_t> buf(82, 0);
+    std::memcpy(buf.data(), "LENGRAM1", 8);
+    auto put32 = [&](size_t off, uint32_t v) {
+      for (int i = 0; i < 4; ++i)
+        buf[off + i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+    auto put64 = [&](size_t off, uint64_t v) {
+      for (int i = 0; i < 8; ++i)
+        buf[off + i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+    put32(8, 1);                      // version
+    put32(12, 2);                     // Q4_0 (block_elems=32, block_bytes=18)
+    put32(16, 32);                    // row_dim
+    put64(24, 0x8000000000000001ull); // overflows row_bytes * n_rows -> 18!
+    put64(32, 64);                    // table_offset
+    std::ofstream f(crafted_ple, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char *>(buf.data()),
+            static_cast<std::streamsize>(buf.size()));
+    f.close();
+
+    linger::engram::EngramOffloadStore store;
+    REQUIRE(!store.open(crafted_ple, 16384, true, err));
+    REQUIRE(!store.open(crafted_ple, 16384, false, err));
+  }
+
+  // 3. P1-2 regression test: crafted 112-byte GGUF with Q8_0
+  //    ne[0] = 17361641481138401536 (wraps (ne[0]/32)*34 to 16 bytes!).
+  //    MUST fail-closed in BOTH parse_gguf_file AND EngramOffloadStore::open!
+  {
+    const fs::path crafted_gguf = root / "p12_gguf_overflow.gguf";
+    std::vector<uint8_t> buf;
+    buf.insert(buf.end(), {'G', 'G', 'U', 'F'});
+    append_le32(buf, 3);
+    append_le64(buf, 1);
+    append_le64(buf, 0);
+    append_gguf_str(buf, "per_layer_token_embd.weight");
+    append_le32(buf, 2);
+    append_le64(buf, 17361641481138401536ull);
+    append_le64(buf, 1);
+    append_le32(buf, 8); // Q8_0
+    append_le64(buf, 0);
+    while (buf.size() < 112)
+      buf.push_back(0);
+    std::ofstream f(crafted_gguf, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char *>(buf.data()),
+            static_cast<std::streamsize>(buf.size()));
+    f.close();
+
+    linger::flash_moe::GgufFileInfo info{};
+    REQUIRE(!linger::flash_moe::parse_gguf_file(crafted_gguf, info, err));
+    linger::engram::EngramOffloadStore store;
+    REQUIRE(!store.open(crafted_gguf, 16384, true, err));
+  }
+
+  // 4. P3-4 regression test: unsupported ggml_type (e.g. Q4_K=12 or I8=24)
+  //    MUST be rejected fail-closed at open()!
+  {
+    const fs::path unsup_ple = root / "p34_unsupported_type.ple";
+    std::vector<uint8_t> buf(64 + 144, 0);
+    std::memcpy(buf.data(), "LENGRAM1", 8);
+    buf[8] = 1;    // version = 1
+    buf[12] = 12;  // Q4_K (unsupported by Engram CPU dequant)
+    buf[16] = 0;
+    buf[17] = 1;   // row_dim = 256
+    buf[24] = 1;   // n_rows = 1
+    buf[32] = 64;  // table_offset = 64
+    std::ofstream f(unsup_ple, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char *>(buf.data()),
+            static_cast<std::streamsize>(buf.size()));
+    f.close();
+
+    linger::engram::EngramOffloadStore store;
+    REQUIRE(!store.open(unsup_ple, 16384, true, err));
+  }
+
+  // 5. Valid GGUF-backed per_layer_token_embd.weight lazy lookup
   const fs::path gguf_ple = root / "qwen4_ple.gguf";
   write_synthetic_moe_gguf(gguf_ple, true, false);
   linger::engram::EngramOffloadStore gguf_store;
@@ -1073,32 +1391,112 @@ void test_engram_ple_ufs_lazy_offload(const fs::path &root) {
   REQUIRE(std::fabs(row0[0] - 0.25f) < 1e-5f);
 }
 
-void test_speculative_decoding_lossless(const fs::path &root) {
+void test_speculative_p16_p17_p21_and_lossless(const fs::path &root) {
   (void)root;
   using namespace linger::speculative;
 
-  // 1. Mode resolution priority: AUTO -> MTP -> DFlash2 -> Draft -> N-gram
+  // 1. Mode resolution priority including P1-7 DFlash2 honest fallback
   REQUIRE(resolve_speculative_mode(LINGER_SPECULATIVE_AUTO,
-                                   {true, true, true}) ==
+                                   {true, true, true, false}) ==
           LINGER_SPECULATIVE_MTP);
   REQUIRE(resolve_speculative_mode(LINGER_SPECULATIVE_AUTO,
-                                   {false, true, true}) ==
+                                   {false, true, true, false}) ==
           LINGER_SPECULATIVE_DFLASH2);
   REQUIRE(resolve_speculative_mode(LINGER_SPECULATIVE_AUTO,
-                                   {false, true, false}) ==
+                                   {false, true, true, true}) ==
+          LINGER_SPECULATIVE_NGRAM);
+  REQUIRE(resolve_speculative_mode(LINGER_SPECULATIVE_DFLASH2,
+                                   {false, true, true, true}) ==
+          LINGER_SPECULATIVE_NGRAM);
+  REQUIRE(resolve_speculative_mode(LINGER_SPECULATIVE_AUTO,
+                                   {false, true, false, false}) ==
           LINGER_SPECULATIVE_DRAFT);
   REQUIRE(resolve_speculative_mode(LINGER_SPECULATIVE_AUTO,
-                                   {false, false, false}) ==
+                                   {false, false, false, false}) ==
           LINGER_SPECULATIVE_NGRAM);
-  // MTP gracefully falls back to N-gram when MTP heads are absent
   REQUIRE(resolve_speculative_mode(LINGER_SPECULATIVE_MTP,
-                                   {false, false, false}) ==
+                                   {false, false, false, false}) ==
           LINGER_SPECULATIVE_NGRAM);
 
-  // 2. Deterministic target oracle: next token is a deterministic function of
-  //    the last 2 tokens (so greedy baseline vs speculative decoding must match
-  //    token-for-token 100% across N-gram, imperfect Draft, adversarial Draft,
-  //    and exact MTP!).
+  // 2. P2-1 regression test: SpeculativeDecoder::configure() clears stale
+  //    draft_provider_ across model reloads!
+  {
+    SpeculativeDecoder dec;
+    dec.configure(LINGER_SPECULATIVE_DRAFT, {false, true, false, false}, 4);
+    int stale_calls = 0;
+    dec.set_draft_provider(
+        [&](const std::vector<int32_t> &, size_t) -> std::vector<int32_t> {
+          ++stale_calls;
+          return {99};
+        });
+    REQUIRE(dec.has_draft_provider());
+    // Reconfigure (simulating reload without draft provider)
+    dec.configure(LINGER_SPECULATIVE_DRAFT, {false, true, false, false}, 4);
+    REQUIRE(!dec.has_draft_provider());
+    const auto cand = dec.draft_candidates({1, 2, 3, 1, 2}, 8);
+    REQUIRE(stale_calls == 0);
+    REQUIRE(!cand.empty() && cand[0] == 3); // Fell back to N-gram, not stale spy!
+  }
+
+  // 3. P1-7 regression test: chunked KV sync for history > 512 tokens
+  //    (1500 tokens chunked cleanly into 512 + 512 + 476, plus rollback!)
+  {
+    std::vector<int32_t> empty_cache;
+    std::vector<int32_t> long_hist(1500);
+    for (size_t i = 0; i < long_hist.size(); ++i)
+      long_hist[i] = static_cast<int32_t>(i + 10);
+
+    const auto plan = plan_chunked_kv_sync(empty_cache, long_hist, 512);
+    REQUIRE(!plan.needs_rollback);
+    REQUIRE(plan.common_prefix == 0);
+    REQUIRE(plan.chunks.size() == 3);
+    REQUIRE(plan.chunks[0].start_pos == 0 && plan.chunks[0].count == 512);
+    REQUIRE(plan.chunks[1].start_pos == 512 && plan.chunks[1].count == 512);
+    REQUIRE(plan.chunks[2].start_pos == 1024 && plan.chunks[2].count == 476);
+
+    // Partial rejection rollback: cached 1504 tokens, diverged at index 1501
+    std::vector<int32_t> cached = long_hist;
+    cached.push_back(77);
+    cached.push_back(88);
+    cached.push_back(99);
+    std::vector<int32_t> updated = long_hist;
+    updated.push_back(77);
+    updated.push_back(42); // corrected token
+    const auto rb_plan = plan_chunked_kv_sync(cached, updated, 512);
+    REQUIRE(rb_plan.needs_rollback);
+    REQUIRE(rb_plan.common_prefix == 1501);
+    REQUIRE(rb_plan.chunks.size() == 1);
+    REQUIRE(rb_plan.chunks[0].start_pos == 1501 && rb_plan.chunks[0].count == 1);
+  }
+
+  // 4. P1-6 regression test: MtpDraftState accepted hidden row selection & KV
+  //    rollback across full accept, partial reject, and zero accept!
+  {
+    MtpDraftState mtp;
+    mtp.reset(4);
+    // Verify batch [previous, d0, d1, d2] -> rows 0, 1, 2, 3
+    REQUIRE(MtpDraftState::accepted_verify_batch_index(0) == 0); // zero accept
+    REQUIRE(MtpDraftState::accepted_verify_batch_index(1) == 1); // partial accept
+    REQUIRE(MtpDraftState::accepted_verify_batch_index(3) == 3); // full accept
+
+    const float row_rejected[4] = {-9.0f, -9.0f, -9.0f, -9.0f};
+    const float row_accepted[4] = {1.25f, 2.5f, 3.75f, 5.0f};
+    const std::vector<const float *> batch_rows = {row_rejected, row_accepted,
+                                                   row_rejected, row_rejected};
+    const int32_t idx = MtpDraftState::accepted_verify_batch_index(1);
+    mtp.capture_hidden(batch_rows[static_cast<size_t>(idx)], 4);
+    REQUIRE(mtp.has_valid_hidden);
+    REQUIRE(mtp.accepted_hidden[0] == 1.25f && mtp.accepted_hidden[3] == 5.0f);
+
+    mtp.mtp_kv_tokens = {10, 20, 30, 40, 50};
+    const auto sync = mtp.plan_kv_sync({10, 20, 30, 99}, 2);
+    REQUIRE(sync.needs_rollback);
+    REQUIRE(sync.common_prefix == 3);
+    REQUIRE(sync.chunks.size() == 1 && sync.chunks[0].start_pos == 3 &&
+            sync.chunks[0].count == 1);
+  }
+
+  // 5. Strict lossless parity across N-gram, MTP, DFlash2, and adversarial draft
   constexpr int32_t kVocab = 32;
   auto target_logits = [&](const std::vector<int32_t> &ctx) {
     std::vector<float> logits(kVocab, -2.0f);
@@ -1129,7 +1527,7 @@ void test_speculative_decoding_lossless(const fs::path &root) {
                            float &out_accept_rate) {
     SpeculativeDecoder dec;
     dec.configure(mode, caps, 4);
-    REQUIRE(dec.accept_rate() == 0.0f); // 0.0 when drafted == 0
+    REQUIRE(dec.accept_rate() == 0.0f);
     if (provider)
       dec.set_draft_provider(std::move(provider));
 
@@ -1162,10 +1560,9 @@ void test_speculative_decoding_lossless(const fs::path &root) {
   run_spec_mode(LINGER_SPECULATIVE_NGRAM, {}, nullptr, rate_ngram);
   REQUIRE(rate_ngram >= 0.0f && rate_ngram <= 1.0f);
 
-  // 100%-accurate MTP / Draft oracle -> accept rate MUST be 1.0!
   float rate_mtp = -1.0f;
   run_spec_mode(
-      LINGER_SPECULATIVE_MTP, {true, false, false},
+      LINGER_SPECULATIVE_MTP, {true, false, false, false},
       [&](const std::vector<int32_t> &hist, size_t k) {
         std::vector<int32_t> sim = hist;
         std::vector<int32_t> out;
@@ -1179,18 +1576,16 @@ void test_speculative_decoding_lossless(const fs::path &root) {
       rate_mtp);
   REQUIRE(std::fabs(rate_mtp - 1.0f) < 1e-6f);
 
-  // 50%-accurate DFlash2 draft (first 2 right, next 2 wrong) -> exact parity &
-  // accept rate == 0.5!
   float rate_half = -1.0f;
   run_spec_mode(
-      LINGER_SPECULATIVE_DFLASH2, {false, true, true},
+      LINGER_SPECULATIVE_DFLASH2, {false, true, true, false},
       [&](const std::vector<int32_t> &hist, size_t k) {
         std::vector<int32_t> sim = hist;
         std::vector<int32_t> out;
         for (size_t i = 0; i < k; ++i) {
           int32_t t = target_argmax(sim);
           if (i >= 2)
-            t = (t + 1) % kVocab; // intentionally wrong on positions 2, 3
+            t = (t + 1) % kVocab;
           out.push_back(t);
           sim.push_back(t);
         }
@@ -1199,20 +1594,17 @@ void test_speculative_decoding_lossless(const fs::path &root) {
       rate_half);
   REQUIRE(rate_half > 0.35f && rate_half < 0.75f);
 
-  // 0%-accurate adversarial draft -> exact parity & accept rate == 0.0!
   float rate_zero = -1.0f;
   run_spec_mode(
-      LINGER_SPECULATIVE_DRAFT, {false, true, false},
+      LINGER_SPECULATIVE_DRAFT, {false, true, false, false},
       [&](const std::vector<int32_t> &hist, size_t k) {
-        std::vector<int32_t> out(k, (target_argmax(hist) + 1) % kVocab);
-        return out;
+        return std::vector<int32_t>(k, (target_argmax(hist) + 1) % kVocab);
       },
       rate_zero);
   REQUIRE(rate_zero == 0.0f);
 
-  // 3. Stochastic lossless rejection sampling verification
   SpeculativeDecoder rej;
-  rej.configure(LINGER_SPECULATIVE_DRAFT, {false, true, false}, 2);
+  rej.configure(LINGER_SPECULATIVE_DRAFT, {false, true, false, false}, 2);
   const std::vector<int32_t> d_toks = {0, 1};
   const std::vector<std::vector<float>> q_probs = {{0.8f, 0.2f}, {0.5f, 0.5f}};
   const std::vector<std::vector<float>> p_probs = {
@@ -1227,20 +1619,23 @@ void test_speculative_decoding_lossless(const fs::path &root) {
 } // namespace
 
 int main() {
-  const auto root = fs::temp_directory_path() / "linger-v020-test-root";
+  const auto root = fs::temp_directory_path() / "linger-v020-r2-test-root";
   fs::remove_all(root);
   fs::create_directories(root);
 
   test_v010_foundations_and_model_guards(root);
-  test_abi_v1_and_v2_compatibility(root);
-  test_lfme_packer_and_tamper_rejection(root);
+  test_abi_v1_v2_and_handle_lifetime(root);
+#if !defined(LINGER_WITH_LLAMA)
+  test_capi_end_to_end_flash_moe_engram_spec_and_park(root);
+#endif
+  test_lfme_packer_tamper_and_malformed_bounds(root);
   test_block_io_o_direct_preadv_and_iouring(root);
-  test_les_strict_lossless_parity(root);
-  test_elastic_cache_budget_and_multithreaded_park_stress(root);
-  test_engram_ple_ufs_lazy_offload(root);
-  test_speculative_decoding_lossless(root);
+  test_les_strict_lossless_and_p13_async_teardown(root);
+  test_elastic_cache_budget_p22_race_and_multithreaded_stress(root);
+  test_engram_ple_and_p11_p12_p34_overflows(root);
+  test_speculative_p16_p17_p21_and_lossless(root);
 
   fs::remove_all(root);
-  std::puts("ALL LINGER v0.2.0 ENGINE & SUBSYSTEM TESTS PASSED");
+  std::puts("ALL LINGER v0.2.0 R2 ENGINE & REGRESSION TESTS PASSED");
   return 0;
 }

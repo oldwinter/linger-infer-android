@@ -14,6 +14,10 @@ constexpr std::uint32_t kLfmeAlign4K = 4096;
 constexpr std::uint32_t kLfmeAlign16K = 16384;
 constexpr std::size_t kLfmeHeaderBytes = 128;
 constexpr std::size_t kLfmeSlotEntryBytes = 64;
+constexpr std::uint32_t kMaxLfmeLayers = 4096;
+constexpr std::uint32_t kMaxLfmeExpertsPerLayer = 65536;
+constexpr std::uint32_t kMaxLfmeShards = 4096;
+constexpr std::uint64_t kMaxLfmeTotalSlots = 2000000ull;
 
 struct LfmeSlotEntry {
   std::uint32_t layer_id = 0;

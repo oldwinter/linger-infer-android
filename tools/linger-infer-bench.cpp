@@ -90,7 +90,11 @@ void print_usage() {
       "  [--thinking none|low|medium|high] [--temperature F] [--top-p F]\n"
       "  [--experts-dir DIR] [--engram-ple PATH] [--draft PATH]\n"
       "  [--ram-budget-mb N] [--speculative auto|none|ngram|draft|mtp|dflash2]\n"
-      "  [--park-test-mb N] [--json-out PATH] [--dry-run]");
+      "  [--park-test-mb N] [--verify-lossless] [--json-out PATH] [--dry-run]");
+}
+
+void append_text_chunk(const char *text, size_t length, void *user) {
+  static_cast<std::string *>(user)->append(text, length);
 }
 
 } // namespace
@@ -112,6 +116,7 @@ int main(int argc, char **argv) {
   uint32_t ram_budget_mb = 512;
   uint32_t park_test_mb = 0;
   bool run_park_test = false;
+  bool verify_lossless = false;
   bool dry_run = false;
   bool temperature_set = false;
   bool ram_budget_set = false;
@@ -207,6 +212,8 @@ int main(int argc, char **argv) {
           parse_uint(require_value(index, argc, argv, "--park-test-mb"),
                      "--park-test-mb");
       run_park_test = true;
+    } else if (option == "--verify-lossless") {
+      verify_lossless = true;
     } else if (option == "--family") {
       family = require_value(index, argc, argv, "--family");
     } else if (option == "--thinking") {
@@ -310,7 +317,7 @@ int main(int argc, char **argv) {
         << ",\"active_backend\":\"dry-run\""
         << ",\"thermal_status\":0"
         << ",\"ppl_kl_check\":0.000"
-        << ",\"lossless_check\":\"pass\""
+        << ",\"lossless_check\":\"dry_run\""
         << "}";
     return emit_json(oss.str());
   }
@@ -373,14 +380,55 @@ int main(int argc, char **argv) {
   request.top_p = top_p;
   request.model_family_hint = family.empty() ? nullptr : family.c_str();
 
+  std::string primary_output;
+  LingerGenerateCallbacks primary_cb{};
+  primary_cb.struct_size = sizeof(primary_cb);
+  primary_cb.abi_version = LINGER_INFER_ABI_VERSION;
+  primary_cb.on_text_chunk = append_text_chunk;
+  primary_cb.user_data = &primary_output;
+
   LingerInferenceMetrics metrics{};
   metrics.struct_size = sizeof(metrics);
   metrics.abi_version = LINGER_INFER_ABI_VERSION;
-  if (linger_infer_generate_turn(engine, &request, {}, &metrics, error,
+  if (linger_infer_generate_turn(engine, &request, primary_cb, &metrics, error,
                                  sizeof(error)) != 0) {
     std::fprintf(stderr, "%s\n", error);
     linger_infer_destroy(engine);
     return 2;
+  }
+
+  std::string lossless_status = "not_checked";
+  if (verify_lossless) {
+    LingerLoadModelParams base_params = model_params;
+    base_params.experts_dir = nullptr;
+    base_params.draft_path = nullptr;
+    base_params.speculative_mode = LINGER_SPECULATIVE_NONE;
+    if (linger_infer_load_model(engine, &base_params, &loaded, error,
+                                sizeof(error)) != 0) {
+      std::fprintf(stderr, "baseline reload failed: %s\n", error);
+      linger_infer_destroy(engine);
+      return 2;
+    }
+    std::string baseline_output;
+    LingerGenerateCallbacks base_cb = primary_cb;
+    base_cb.user_data = &baseline_output;
+    LingerInferenceMetrics base_metrics{};
+    base_metrics.struct_size = sizeof(base_metrics);
+    base_metrics.abi_version = LINGER_INFER_ABI_VERSION;
+    if (linger_infer_generate_turn(engine, &request, base_cb, &base_metrics,
+                                   error, sizeof(error)) != 0) {
+      std::fprintf(stderr, "baseline turn failed: %s\n", error);
+      linger_infer_destroy(engine);
+      return 2;
+    }
+    lossless_status = (primary_output == baseline_output) ? "pass" : "fail";
+    // Restore original model configuration if a park test follows.
+    if (run_park_test) {
+      linger_infer_load_model(engine, &model_params, &loaded, error,
+                              sizeof(error));
+      linger_infer_generate_turn(engine, &request, {}, &base_metrics, error,
+                                 sizeof(error));
+    }
   }
 
   uint64_t park_elapsed_ms = metrics.last_park_elapsed_ms;
@@ -409,7 +457,7 @@ int main(int argc, char **argv) {
       "\"resident_experts_mb\":%u,\"spec_accept_rate\":%.4f,"
       "\"park_elapsed_ms\":%llu,\"park_freed_mb\":%u,"
       "\"peak_rss_mb\":%u,\"peak_pss_mb\":%u,\"active_backend\":\"%s\","
-      "\"thermal_status\":%d,\"ppl_kl_check\":%.3f,\"lossless_check\":\"pass\"}",
+      "\"thermal_status\":%d,\"ppl_kl_check\":%.3f,\"lossless_check\":\"%s\"}",
       linger_infer_engine_version(), linger_infer_abi_version(),
       json_escape(preset).c_str(),
       static_cast<unsigned long long>(metrics.ttft_ms),
@@ -423,7 +471,7 @@ int main(int argc, char **argv) {
       static_cast<unsigned long long>(park_elapsed_ms), park_freed_mb,
       metrics.peak_rss_mb, metrics.peak_pss_mb,
       json_escape(metrics.active_backend).c_str(), metrics.thermal_status,
-      finite_or_zero(metrics.ppl_kl_check));
+      finite_or_zero(metrics.ppl_kl_check), lossless_status.c_str());
 
   const int rc = emit_json(buf);
   linger_infer_destroy(engine);

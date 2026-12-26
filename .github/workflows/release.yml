@@ -66,6 +66,7 @@ jobs:
           -DVulkan_LIBRARY="$VULKAN_LIBRARY"
           -DCMAKE_MAKE_PROGRAM="$ANDROID_SDK_ROOT/cmake/3.22.1/bin/ninja"
           -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DBUILD_TESTING=OFF
           -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON -DGGML_OPENMP=OFF -DLINGER_ENABLE_LLAMA=ON
       - run: cmake --build build-android --parallel 2
       - name: Verify 16 KiB ELF
