@@ -114,6 +114,21 @@ void MtpDraftState::record_target_hidden(std::size_t pos, std::int32_t token,
   capture_hidden(hidden_row, dim);
 }
 
+bool MtpDraftState::has_complete_prefix_hiddens(
+    std::size_t prefix_len) const noexcept {
+  if (n_embd_nextn == 0)
+    return false;
+  if (prefix_len == 0)
+    return true;
+  if (!has_valid_hidden || target_hidden_valid.size() < prefix_len)
+    return false;
+  for (std::size_t p = 0; p < prefix_len; ++p) {
+    if (!target_hidden_valid[p])
+      return false;
+  }
+  return true;
+}
+
 const float *
 MtpDraftState::hidden_for_mtp_pos(std::size_t mtp_pos) const noexcept {
   if (mtp_pos == 0 || n_embd_nextn == 0)

@@ -429,6 +429,47 @@ void test_abi_v1_v2_and_handle_lifetime(const fs::path &root) {
   REQUIRE(linger_infer_trim_memory(h_canon, -100) == -1);
   REQUIRE(linger_infer_trim_memory(h_canon, 0) == 0);
 
+  // P2-2: Registry-backed HandleCallGuard + linger_infer_destroy safety across
+  // and AFTER destroy (runs in both host and LINGER_WITH_LLAMA builds): 4
+  // cancel threads continuously hammer linger_infer_cancel across and after
+  // linger_infer_destroy completes, plus double-destroy no-op check.
+  for (int iter = 0; iter < 30; ++iter) {
+    LingerEngineHandle *hr = nullptr;
+    REQUIRE(linger_infer_create(&cfg_v2, &hr, error, sizeof(error)) == 0 && hr);
+    std::atomic<int> started{0};
+    std::atomic<bool> destroyed{false};
+    std::atomic<int> post_destroy_calls{0};
+    std::atomic<bool> stop_threads{false};
+    std::vector<std::thread> cancelers;
+    for (int t = 0; t < 4; ++t) {
+      cancelers.emplace_back([&] {
+        started.fetch_add(1, std::memory_order_release);
+        while (!stop_threads.load(std::memory_order_acquire)) {
+          const bool after_destroy = destroyed.load(std::memory_order_acquire);
+          const int rc = linger_infer_cancel(hr, 12345);
+          REQUIRE(rc == 0 || rc == -2);
+          if (after_destroy) {
+            REQUIRE(rc == -2);
+            post_destroy_calls.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+    }
+    while (started.load(std::memory_order_acquire) < 4) {
+      std::this_thread::yield();
+    }
+    linger_infer_destroy(hr);
+    // Double destroy must be a safe no-op.
+    linger_infer_destroy(hr);
+    destroyed.store(true, std::memory_order_release);
+    while (post_destroy_calls.load(std::memory_order_relaxed) < 40) {
+      std::this_thread::yield();
+    }
+    stop_threads.store(true, std::memory_order_release);
+    for (auto &t : cancelers)
+      t.join();
+  }
+
   // P2-3: Concurrent park_expert_memory_ex + trim_memory + set_vision_resolution
   // racing against linger_infer_destroy while HandleCallGuard protects lifetime.
   {
@@ -613,10 +654,11 @@ void test_abi_v1_v2_and_handle_lifetime(const fs::path &root) {
   worker.join();
   destroyer.join();
 
-  // P1-3 + P2-1 regression: load_model already waiting on generation_mu when
-  // destroy begins + concurrent cancel threads. Main releases blocking.release
-  // BEFORE joining load_thread/worker2/destroyer2 -> zero deadlock, zero UAF!
-  for (int iter = 0; iter < 5; ++iter) {
+  // R4 P2-2 + P1-3 regression: 30 iterations with active blocking generation,
+  // 4 cancel threads continuously hammering linger_infer_cancel(h2, 12345)
+  // across AND AFTER generate_turn exits and linger_infer_destroy completes,
+  // plus concurrent load_model via explicit cv rendezvous (zero sleep_for!).
+  for (int iter = 0; iter < 30; ++iter) {
     LingerEngineHandle *h2 = nullptr;
     REQUIRE(linger_infer_create(&cfg_v1, &h2, error, sizeof(error)) == 0 && h2);
     REQUIRE(linger_infer_load_model(h2, &canon_v2, nullptr, error,
@@ -641,30 +683,61 @@ void test_abi_v1_v2_and_handle_lifetime(const fs::path &root) {
       blocking2.condition.wait(lock, [&] { return blocking2.entered; });
     }
     REQUIRE(linger_infer_cancel(h2, breq.request_seq) == 0);
-    std::atomic<bool> load_started{false};
+
+    std::mutex start_mu;
+    std::condition_variable start_cv;
+    int ready_count = 0;
+    bool go = false;
     std::atomic<int> load_rc{0};
+    std::atomic<bool> destroyed{false};
+    std::atomic<int> post_destroy_calls{0};
+    std::atomic<bool> stop_cancels{false};
+
+    auto wait_start = [&] {
+      std::unique_lock lock(start_mu);
+      ++ready_count;
+      start_cv.notify_all();
+      start_cv.wait(lock, [&] { return go; });
+    };
+
     std::thread load_thread([&] {
-      load_started.store(true, std::memory_order_release);
+      wait_start();
       char lerr[128]{};
       load_rc.store(
           linger_infer_load_model(h2, &canon_v2, nullptr, lerr, sizeof(lerr)),
           std::memory_order_release);
     });
-    while (!load_started.load(std::memory_order_acquire)) {
-      std::this_thread::yield();
+    std::vector<std::thread> cancel_threads;
+    cancel_threads.reserve(4);
+    for (int t = 0; t < 4; ++t) {
+      cancel_threads.emplace_back([&] {
+        wait_start();
+        while (!stop_cancels.load(std::memory_order_acquire)) {
+          const bool after_destroy = destroyed.load(std::memory_order_acquire);
+          const int rc = linger_infer_cancel(h2, 12345);
+          REQUIRE(rc == 0 || rc == -2);
+          if (after_destroy) {
+            REQUIRE(rc == -2);
+            post_destroy_calls.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    std::thread destroyer2([&] { linger_infer_destroy(h2); });
+    std::thread destroyer2([&] {
+      wait_start();
+      linger_infer_destroy(h2);
+    });
+
+    {
+      std::unique_lock lock(start_mu);
+      start_cv.wait(lock, [&] { return ready_count == 6; });
+      go = true;
+    }
+    start_cv.notify_all();
+
     while (linger_infer_set_vision_resolution(h2, 512) == 0) {
       std::this_thread::yield();
     }
-    std::thread cancel_hammer([&] {
-      for (int c = 0; c < 20; ++c) {
-        const int rc = linger_infer_cancel(h2, breq.request_seq);
-        REQUIRE(rc == 0 || rc == -2);
-      }
-    });
-    cancel_hammer.join();
     {
       std::lock_guard lock(blocking2.mutex);
       blocking2.release = true;
@@ -673,6 +746,13 @@ void test_abi_v1_v2_and_handle_lifetime(const fs::path &root) {
     worker2.join();
     load_thread.join();
     destroyer2.join();
+    destroyed.store(true, std::memory_order_release);
+    while (post_destroy_calls.load(std::memory_order_relaxed) < 40) {
+      std::this_thread::yield();
+    }
+    stop_cancels.store(true, std::memory_order_release);
+    for (auto &ct : cancel_threads)
+      ct.join();
     REQUIRE(load_rc.load(std::memory_order_acquire) == -3);
   }
 #endif
@@ -1129,6 +1209,113 @@ void test_les_strict_lossless_and_p13_async_teardown(const fs::path &root) {
     REQUIRE(rt.cache()->resident_slab_count() == 0);
     REQUIRE(rt.cache()->resident_bytes() == 0);
     REQUIRE(pstat.deferred_pinned_slabs == 0);
+  }
+
+  // R4 P2-1 regression test A: two threads simultaneously calling park_memory(0)
+  // right after scheduler prefetch_layer across 30 iterations -> BOTH threads
+  // MUST observe remaining_resident_bytes == 0 and deferred_pinned_slabs == 0!
+  for (int iter = 0; iter < 30; ++iter) {
+    rt.scheduler()->prefetch_layer(0, {0, 1, 2, 3});
+    rt.scheduler()->prefetch_layer(1, {0, 1, 2, 3});
+    std::mutex bmu;
+    std::condition_variable bcv;
+    int ready = 0;
+    bool go = false;
+    linger::flash_moe::ParkMemoryStats p1{}, p2{};
+    auto run_park = [&](linger::flash_moe::ParkMemoryStats &out_stat) {
+      {
+        std::unique_lock lock(bmu);
+        ++ready;
+        bcv.notify_all();
+        bcv.wait(lock, [&] { return go; });
+      }
+      out_stat = rt.park_memory(0);
+    };
+    std::thread t1(run_park, std::ref(p1));
+    std::thread t2(run_park, std::ref(p2));
+    {
+      std::unique_lock lock(bmu);
+      bcv.wait(lock, [&] { return ready == 2; });
+      go = true;
+    }
+    bcv.notify_all();
+    t1.join();
+    t2.join();
+    REQUIRE(p1.remaining_resident_bytes == 0);
+    REQUIRE(p1.remaining_resident_mb == 0);
+    REQUIRE(p1.deferred_pinned_slabs == 0);
+    REQUIRE(p2.remaining_resident_bytes == 0);
+    REQUIRE(p2.remaining_resident_mb == 0);
+    REQUIRE(p2.deferred_pinned_slabs == 0);
+    REQUIRE(rt.cache()->resident_slab_count() == 0);
+    REQUIRE(rt.cache()->resident_bytes() == 0);
+  }
+
+  // R4 P2-1 regression test B: 96 queued async Prefetch jobs followed by two
+  // concurrent park_memory(0) callers across 10 iterations -> BOTH callers
+  // MUST wait for ALL cancelled + worker prefetch completions and observe zero
+  // residual/deferred slabs!
+  {
+    const auto *slot0 = rt.pack().find_slot(0, 0);
+    REQUIRE(slot0 != nullptr);
+    for (int iter = 0; iter < 10; ++iter) {
+      for (uint32_t j = 0; j < 96; ++j) {
+        auto acq = rt.cache()->acquire_or_reserve(
+            linger::flash_moe::ExpertKey{100u, j}, slot0->slot.payload_bytes,
+            slot0->slot.aligned_bytes);
+        REQUIRE(acq.needs_load && acq.pin);
+        auto held_pin =
+            std::make_shared<linger::flash_moe::PinGuard>(std::move(acq.pin));
+        linger::flash_moe::ExpertSlab *raw_slab = held_pin->get();
+        rt.io()->read_async(
+            0, slot0->slot.file_offset, raw_slab->buffer.data(),
+            static_cast<size_t>(slot0->slot.aligned_bytes),
+            linger::flash_moe::IoPriority::Prefetch,
+            [raw_slab, held_pin = std::move(held_pin)](bool ok) {
+              if (ok) {
+                raw_slab->mark_ready();
+              } else {
+                raw_slab->mark_failed();
+                raw_slab->park_deferred.store(true, std::memory_order_seq_cst);
+              }
+              held_pin->reset();
+            });
+      }
+      std::mutex bmu;
+      std::condition_variable bcv;
+      int ready = 0;
+      bool go = false;
+      linger::flash_moe::ParkMemoryStats p1{}, p2{};
+      auto run_park = [&](linger::flash_moe::ParkMemoryStats &out_stat,
+                          bool use_trim) {
+        {
+          std::unique_lock lock(bmu);
+          ++ready;
+          bcv.notify_all();
+          bcv.wait(lock, [&] { return go; });
+        }
+        out_stat = use_trim ? rt.handle_android_trim(15) : rt.park_memory(0);
+      };
+      std::thread t1(run_park, std::ref(p1), false);
+      std::thread t2(run_park, std::ref(p2), (iter % 2) == 1);
+      {
+        std::unique_lock lock(bmu);
+        bcv.wait(lock, [&] { return ready == 2; });
+        go = true;
+      }
+      bcv.notify_all();
+      t1.join();
+      t2.join();
+      REQUIRE(p1.remaining_resident_bytes == 0);
+      REQUIRE(p1.remaining_resident_mb == 0);
+      REQUIRE(p1.deferred_pinned_slabs == 0);
+      REQUIRE(p2.remaining_resident_bytes == 0);
+      REQUIRE(p2.remaining_resident_mb == 0);
+      REQUIRE(p2.deferred_pinned_slabs == 0);
+      REQUIRE(rt.cache()->resident_slab_count() == 0);
+      REQUIRE(rt.cache()->resident_bytes() == 0);
+    }
+    rt.io()->set_pressure_level(0);
   }
 
   // P1-3 regression test: enqueue async LES prefetches and immediately destroy
@@ -1676,6 +1863,45 @@ void test_speculative_p16_p17_p21_and_lossless(const fs::path &root) {
     REQUIRE(mtp.hidden_for_mtp_pos(5)[0] == 5.0f);
     REQUIRE(mtp.hidden_for_mtp_pos(6)[0] == 6.0f);
     REQUIRE(mtp.accepted_hidden[0] == 7.0f);
+    REQUIRE(mtp.has_complete_prefix_hiddens(7));
+
+    // R4 P3-1 regression: MTP bypasses KV snapshot restore (so prompt prefill
+    // populates real per-position target_hiddens) and disables MTP on
+    // multimodal turns (media_evaluated == true), and rejects incomplete/sparse
+    // target_hiddens rather than feeding zero-filled states for pos > 0.
+    REQUIRE(!MtpDraftState::should_restore_kv_snapshot(LINGER_SPECULATIVE_MTP,
+                                                       true));
+    REQUIRE(MtpDraftState::should_restore_kv_snapshot(LINGER_SPECULATIVE_MTP,
+                                                      false));
+    REQUIRE(MtpDraftState::should_restore_kv_snapshot(LINGER_SPECULATIVE_NGRAM,
+                                                      true));
+    REQUIRE(MtpDraftState::should_restore_kv_snapshot(LINGER_SPECULATIVE_NONE,
+                                                      false));
+
+    REQUIRE(MtpDraftState::should_enable_mtp_for_turn(LINGER_SPECULATIVE_MTP,
+                                                      true, false));
+    REQUIRE(!MtpDraftState::should_enable_mtp_for_turn(LINGER_SPECULATIVE_MTP,
+                                                       true, true));
+    REQUIRE(!MtpDraftState::should_enable_mtp_for_turn(LINGER_SPECULATIVE_NGRAM,
+                                                       true, false));
+
+    // Simulated restored-snapshot sparse state (only last token pos 2 recorded):
+    // has_complete_prefix_hiddens(3) MUST be false so MTP never uses zeros!
+    MtpDraftState sparse_mtp;
+    sparse_mtp.reset(4);
+    sparse_mtp.record_target_hidden(2, 30, h2, 4);
+    REQUIRE(!sparse_mtp.has_complete_prefix_hiddens(3));
+    REQUIRE(sparse_mtp.hidden_for_mtp_pos(1) == nullptr);
+    REQUIRE(sparse_mtp.hidden_for_mtp_pos(2) == nullptr);
+    // Once full prompt positions 0..2 are populated, prefix is complete:
+    sparse_mtp.record_target_hidden(0, 10, h0, 4);
+    sparse_mtp.record_target_hidden(1, 20, h1, 4);
+    REQUIRE(sparse_mtp.has_complete_prefix_hiddens(3));
+
+    // Simulated multimodal turn (no prompt h_nextn recorded): incomplete!
+    MtpDraftState mm_mtp;
+    mm_mtp.reset(4);
+    REQUIRE(!mm_mtp.has_complete_prefix_hiddens(4));
   }
 
   // 5. Strict lossless parity across N-gram, MTP, DFlash2, and adversarial draft

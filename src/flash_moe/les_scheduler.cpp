@@ -72,7 +72,8 @@ std::size_t LookaheadExpertScheduler::prefetch_layer(
     return 0;
   std::size_t enqueued = 0;
   for (std::uint32_t expert_id : predicted) {
-    if (!io_.allow_prefetch_enqueue())
+    BlockIoEngine::PrefetchSubmitToken submit_token(io_);
+    if (!submit_token)
       break;
     const LfmeSlotLocation *loc = pack_.find_slot(next_layer, expert_id);
     if (!loc || loc->shard_index >= shard_handles_.size())

@@ -30,6 +30,7 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -487,18 +488,39 @@ struct LingerEngineHandle {
 
 namespace {
 
-// Unified RAII handle lifecycle guard: every C-ABI entry point acquires this
-// before dereferencing handle resources so linger_infer_destroy waits for all
-// concurrent calls (including load_model, park_expert_memory_ex, trim_memory)
-// to exit cleanly before deleting the handle.
+struct HandleRegistry {
+  std::mutex mu;
+  std::unordered_map<const LingerEngineHandle *,
+                     std::shared_ptr<LingerEngineHandle>>
+      live;
+};
+
+HandleRegistry &handle_registry() {
+  static HandleRegistry registry;
+  return registry;
+}
+
+// Unified RAII handle lifecycle guard backed by the process-wide handle
+// registry. Every C-ABI entry point looks up `raw` under the registry mutex
+// and retains a `std::shared_ptr<LingerEngineHandle>` before touching
+// `state_mu`, eliminating the rejected-call UAF race against
+// `linger_infer_destroy` even for calls that arrive across/after destroy.
 class HandleCallGuard {
 public:
-  explicit HandleCallGuard(LingerEngineHandle *handle) : handle_(handle) {
-    if (!handle_)
+  explicit HandleCallGuard(LingerEngineHandle *raw) {
+    if (!raw)
       return;
-    std::lock_guard lock(handle_->state_mu);
-    if (!handle_->destroying.load(std::memory_order_acquire)) {
-      ++handle_->active_calls;
+    {
+      auto &reg = handle_registry();
+      std::lock_guard reg_lock(reg.mu);
+      auto it = reg.live.find(raw);
+      if (it == reg.live.end())
+        return;
+      owned_ = it->second;
+    }
+    std::lock_guard lock(owned_->state_mu);
+    if (!owned_->destroying.load(std::memory_order_acquire)) {
+      ++owned_->active_calls;
       acquired_ = true;
     }
   }
@@ -508,18 +530,20 @@ public:
   HandleCallGuard &operator=(const HandleCallGuard &) = delete;
 
   bool acquired() const noexcept { return acquired_; }
+  LingerEngineHandle *get() const noexcept { return owned_.get(); }
 
   void release() noexcept {
-    if (!acquired_ || !handle_)
-      return;
-    std::lock_guard lock(handle_->state_mu);
-    acquired_ = false;
-    if (--handle_->active_calls == 0)
-      handle_->idle_cv.notify_all();
+    if (acquired_ && owned_) {
+      std::lock_guard lock(owned_->state_mu);
+      acquired_ = false;
+      if (--owned_->active_calls == 0)
+        owned_->idle_cv.notify_all();
+    }
+    owned_.reset();
   }
 
 private:
-  LingerEngineHandle *handle_ = nullptr;
+  std::shared_ptr<LingerEngineHandle> owned_;
   bool acquired_ = false;
 };
 
@@ -660,11 +684,7 @@ extern "C" int linger_infer_create(const LingerEngineConfig *input,
     }
     const auto cfg =
         copy_input_versioned(input, LINGER_INFER_ENGINE_CONFIG_V1_MIN_SIZE);
-    auto *handle = new (std::nothrow) LingerEngineHandle;
-    if (!handle) {
-      set_error(error, error_cap, "out of memory");
-      return -2;
-    }
+    auto handle = std::make_shared<LingerEngineHandle>();
     handle->max_context =
         cfg.max_context_tokens ? cfg.max_context_tokens : 4096;
     handle->cpu_threads = cfg.cpu_threads;
@@ -682,8 +702,17 @@ extern "C" int linger_infer_create(const LingerEngineConfig *input,
     if (!handle->cpu_threads) {
       handle->cpu_threads = std::max(1u, std::thread::hardware_concurrency());
     }
-    *out = handle;
+    LingerEngineHandle *raw = handle.get();
+    {
+      auto &reg = handle_registry();
+      std::lock_guard lock(reg.mu);
+      reg.live.emplace(raw, std::move(handle));
+    }
+    *out = raw;
     return 0;
+  } catch (const std::bad_alloc &) {
+    set_error(error, error_cap, "out of memory");
+    return -2;
   } catch (const std::exception &ex) {
     set_error(error, error_cap, ex.what());
     return -99;
@@ -1039,6 +1068,12 @@ extern "C" int linger_infer_load_model(LingerEngineHandle *handle,
 
             const size_t n_embd = mtp_state->n_embd_nextn;
             const size_t prefix_len = history.size() - 1;
+            if (!shared_mem &&
+                !mtp_state->has_complete_prefix_hiddens(prefix_len)) {
+              // Never feed zero-filled hidden rows for pos > 0 if prompt
+              // target h_nextn states are incomplete (e.g. multimodal turn).
+              return {};
+            }
             const std::vector<int32_t> prefix(
                 history.begin(),
                 history.begin() + static_cast<std::ptrdiff_t>(prefix_len));
@@ -1828,9 +1863,19 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
                                       prompt;
     const std::string snapshot_relative =
         "session-" + std::to_string(request.session_id) + ".kv";
+    const bool mtp_has_ctx =
+        (mtp_context != nullptr && active_mtp_state != nullptr &&
+         active_mtp_state->n_embd_nextn > 0);
+    const bool mtp_turn_enabled =
+        linger::speculative::MtpDraftState::should_enable_mtp_for_turn(
+            handle->spec_decoder.active_mode(), mtp_has_ctx, media_evaluated);
+    const bool allow_kv_snapshot =
+        !media_evaluated && !handle->kv_dir.empty() &&
+        linger::speculative::MtpDraftState::should_restore_kv_snapshot(
+            handle->spec_decoder.active_mode(), mtp_has_ctx);
     std::string snapshot_payload;
     bool restored_snapshot = false;
-    if (!media_evaluated && !handle->kv_dir.empty()) {
+    if (allow_kv_snapshot) {
       restored_snapshot =
           linger::internal::read_kv_snapshot(
               handle->kv_dir, snapshot_relative, snapshot_hash,
@@ -1857,20 +1902,13 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
                   "llama_decode snapshot tail failed or cancelled");
         return -5;
       }
-      if (active_mtp_state && mtp_context &&
-          active_mtp_state->n_embd_nextn > 0) {
-        const float *h = llama_get_embeddings_nextn_ith(context, 0);
-        active_mtp_state->record_target_hidden(
-            tokens.size() - 1, static_cast<int32_t>(tokens.back()), h,
-            active_mtp_state->n_embd_nextn);
-      }
       next_position = static_cast<llama_pos>(tokens.size());
     } else if (!media_evaluated) {
       if (decode_tokens(context, tokens,
                         std::min<uint32_t>(512, context_capacity),
                         handle->destroying, handle->active_request_seq,
                         handle->cancelled_request_seq,
-                        mtp_context ? active_mtp_state.get() : nullptr,
+                        mtp_turn_enabled ? active_mtp_state.get() : nullptr,
                         mtp_shared_mem) != 0) {
         finish_turn();
         set_error(error, error_cap, "llama_decode prefill failed or cancelled");
@@ -1935,7 +1973,9 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
                                 step_u32_tokens, 0);
 
     const bool use_speculative =
-        handle->spec_decoder.active_mode() != LINGER_SPECULATIVE_NONE;
+        handle->spec_decoder.active_mode() != LINGER_SPECULATIVE_NONE &&
+        !(handle->spec_decoder.active_mode() == LINGER_SPECULATIVE_MTP &&
+          !mtp_turn_enabled);
     llama_token previous = llama_sampler_sample(sampler, context, -1);
 
     auto emit_token = [&](llama_token tok) {
@@ -2005,8 +2045,7 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
 
         // Capture real target hidden rows for all accepted tokens BEFORE KV
         // rollback (explicit non-negative indices 0..accepted_count, never -1).
-        if (active_mtp_state && mtp_context &&
-            active_mtp_state->n_embd_nextn > 0) {
+        if (mtp_turn_enabled) {
           if (!mtp_shared_mem) {
             for (size_t k = 0; k <= ver.accepted_count; ++k) {
               const float *hk = llama_get_embeddings_nextn_ith(
@@ -2056,8 +2095,7 @@ extern "C" int linger_infer_generate_turn(LingerEngineHandle *handle,
                        handle->cancelled_request_seq) != 0) {
           break;
         }
-        if (active_mtp_state && mtp_context &&
-            active_mtp_state->n_embd_nextn > 0) {
+        if (mtp_turn_enabled) {
           const float *h = llama_get_embeddings_nextn_ith(context, 0);
           active_mtp_state->record_target_hidden(
               static_cast<size_t>(next_position),
@@ -2467,51 +2505,68 @@ extern "C" void linger_infer_unload(LingerEngineHandle *handle) {
 extern "C" void linger_infer_destroy(LingerEngineHandle *handle) {
   if (!handle)
     return;
+  std::shared_ptr<LingerEngineHandle> owned;
   try {
     {
-      std::lock_guard lock(handle->state_mu);
-      handle->destroying.store(true, std::memory_order_release);
-      handle->cancelled_request_seq.store(handle->active_request_seq.load());
+      auto &reg = handle_registry();
+      std::lock_guard reg_lock(reg.mu);
+      auto it = reg.live.find(handle);
+      if (it == reg.live.end())
+        return; // Unknown or already destroyed (double-destroy safe no-op).
+      owned = std::move(it->second);
+      owned->destroying.store(true, std::memory_order_release);
+      reg.live.erase(it);
     }
     {
-      std::unique_lock lock(handle->state_mu);
-      handle->idle_cv.wait(lock, [&] { return handle->active_calls == 0; });
+      std::lock_guard lock(owned->state_mu);
+      owned->destroying.store(true, std::memory_order_release);
+      owned->cancelled_request_seq.store(owned->active_request_seq.load());
     }
     {
-      std::unique_lock generation_lock(handle->generation_mu);
-      std::lock_guard lock(handle->state_mu);
-      handle->spec_decoder.reset();
-      handle->mtp_state.reset();
-      handle->flash_moe.reset();
-      handle->engram_store.reset();
+      std::unique_lock lock(owned->state_mu);
+      owned->idle_cv.wait(lock, [&] { return owned->active_calls == 0; });
+    }
+    std::shared_ptr<linger::flash_moe::FlashMoeRuntime> old_flash_moe;
+    std::shared_ptr<linger::engram::EngramOffloadStore> old_engram;
+    {
+      std::unique_lock generation_lock(owned->generation_mu);
+      std::lock_guard lock(owned->state_mu);
+      owned->spec_decoder.reset();
+      owned->mtp_state.reset();
+      old_flash_moe = std::move(owned->flash_moe);
+      old_engram = std::move(owned->engram_store);
 #if defined(LINGER_WITH_LLAMA)
-      if (handle->mmproj) {
-        mtmd_free(handle->mmproj);
-        handle->mmproj = nullptr;
+      if (owned->mmproj) {
+        mtmd_free(owned->mmproj);
+        owned->mmproj = nullptr;
       }
-      if (handle->draft_context) {
-        llama_free(handle->draft_context);
-        handle->draft_context = nullptr;
+      if (owned->draft_context) {
+        llama_free(owned->draft_context);
+        owned->draft_context = nullptr;
       }
-      if (handle->draft_model) {
-        llama_model_free(handle->draft_model);
-        handle->draft_model = nullptr;
+      if (owned->draft_model) {
+        llama_model_free(owned->draft_model);
+        owned->draft_model = nullptr;
       }
-      if (handle->mtp_context) {
-        llama_free(handle->mtp_context);
-        handle->mtp_context = nullptr;
+      if (owned->mtp_context) {
+        llama_free(owned->mtp_context);
+        owned->mtp_context = nullptr;
       }
-      if (handle->context) {
-        llama_free(handle->context);
-        handle->context = nullptr;
+      if (owned->context) {
+        llama_free(owned->context);
+        owned->context = nullptr;
       }
-      if (handle->model) {
-        llama_model_free(handle->model);
-        handle->model = nullptr;
+      if (owned->model) {
+        llama_model_free(owned->model);
+        owned->model = nullptr;
       }
 #endif
     }
+    // Synchronously tear down heavy runtimes/worker threads BEFORE returning;
+    // the thin LingerEngineHandle shell (and state_mu) frees automatically once
+    // `owned` and any already-entered rejected HandleCallGuard drop.
+    old_flash_moe.reset();
+    old_engram.reset();
   } catch (...) {
   }
-  delete handle;
 }

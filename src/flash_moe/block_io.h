@@ -113,15 +113,54 @@ public:
   bool read_aligned(int shard_handle, std::uint64_t offset, void *dst,
                     std::size_t length, std::string &error);
 
+  // RAII scope that prevents any new Prefetch submissions, cancels all queued
+  // Prefetch jobs, and waits until all worker-executed AND caller-cancelled
+  // prefetch completions have finished before allowing callers to proceed.
+  // Demand I/O remains unaffected throughout the scope.
+  class PrefetchQuiesceGuard {
+  public:
+    explicit PrefetchQuiesceGuard(BlockIoEngine &io);
+    ~PrefetchQuiesceGuard();
+
+    PrefetchQuiesceGuard(const PrefetchQuiesceGuard &) = delete;
+    PrefetchQuiesceGuard &operator=(const PrefetchQuiesceGuard &) = delete;
+    PrefetchQuiesceGuard(PrefetchQuiesceGuard &&other) noexcept;
+    PrefetchQuiesceGuard &operator=(PrefetchQuiesceGuard &&other) noexcept;
+
+  private:
+    BlockIoEngine *io_ = nullptr;
+  };
+
+  // RAII scope acquired by prefetch producers BEFORE reserving a Loading slab
+  // so an in-flight prefetch reservation cannot race past an active quiesce.
+  class PrefetchSubmitToken {
+  public:
+    explicit PrefetchSubmitToken(BlockIoEngine &io);
+    ~PrefetchSubmitToken();
+
+    PrefetchSubmitToken(const PrefetchSubmitToken &) = delete;
+    PrefetchSubmitToken &operator=(const PrefetchSubmitToken &) = delete;
+
+    explicit operator bool() const noexcept { return active_; }
+
+  private:
+    BlockIoEngine *io_ = nullptr;
+    bool active_ = false;
+  };
+
   // Asynchronous prioritized read executed on the I/O worker pool.
   std::future<bool> read_async(int shard_handle, std::uint64_t offset,
                                void *dst, std::size_t length,
                                IoPriority priority,
                                std::function<void(bool)> completion = nullptr);
 
-  // Cancels all queued Prefetch jobs immediately (invoking their cancellation
-  // completions outside queue_mu_) and waits until any currently-executing
-  // Prefetch read on worker threads finishes (including its completion).
+  // Acquires an RAII quiesce guard that keeps prefetches quiesced for the full
+  // lifetime of the returned guard (e.g. across ElasticExpertCache::park_memory).
+  PrefetchQuiesceGuard acquire_prefetch_quiesce() {
+    return PrefetchQuiesceGuard(*this);
+  }
+
+  // Convenience one-shot cancel + drain of all queued and active prefetches.
   void cancel_and_drain_prefetches();
 
   // Adaptive throttling controls (0 = normal, 1 = moderate, 2 = high, 3 = critical).
@@ -160,6 +199,11 @@ private:
 
   struct RawIoUring;
 
+  void begin_prefetch_quiesce();
+  void end_prefetch_quiesce() noexcept;
+  bool try_begin_prefetch_submit();
+  void end_prefetch_submit() noexcept;
+
   void worker_loop();
   bool read_via_preadv(int fd, std::uint64_t offset, void *dst,
                        std::size_t length, bool direct_mode,
@@ -184,6 +228,7 @@ private:
   std::uint64_t next_seq_ = 1;
   bool stop_ = false;
   std::size_t active_prefetch_workers_ = 0;
+  std::size_t active_prefetch_completions_ = 0;
   std::atomic<std::size_t> prefetch_quiesce_depth_{0};
   std::vector<std::thread> workers_;
 

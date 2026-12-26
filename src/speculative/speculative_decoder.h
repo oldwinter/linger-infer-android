@@ -101,6 +101,31 @@ struct MtpDraftState {
   void record_target_hidden(std::size_t pos, std::int32_t token,
                             const float *hidden_row, std::size_t dim);
 
+  // When MTP is active, KV snapshot restore must be bypassed so full prompt
+  // prefill populates real per-position target_hiddens instead of zero-filled
+  // prompt prefixes.
+  static constexpr bool
+  should_restore_kv_snapshot(LingerSpeculativeMode active_mode,
+                             bool has_mtp_context) noexcept {
+    return !(active_mode == LINGER_SPECULATIVE_MTP && has_mtp_context);
+  }
+
+  // Multimodal turns evaluate prompts via mtmd_helper_eval_chunks rather than
+  // decode_tokens so prompt h_nextn rows are absent; skip MTP drafting for
+  // that turn rather than drafting with zero-filled states.
+  static constexpr bool
+  should_enable_mtp_for_turn(LingerSpeculativeMode active_mode,
+                             bool has_mtp_context,
+                             bool media_evaluated) noexcept {
+    return active_mode == LINGER_SPECULATIVE_MTP && has_mtp_context &&
+           !media_evaluated;
+  }
+
+  // Returns true iff every prompt/prefix position [0 .. prefix_len) has a
+  // recorded real target hidden row (so MTP never feeds zero-filled states for
+  // pos > 0).
+  bool has_complete_prefix_hiddens(std::size_t prefix_len) const noexcept;
+
   // Returns real target hidden row h_{mtp_pos - 1} paired with token at
   // `mtp_pos`, or nullptr for mtp_pos == 0 / missing row.
   const float *hidden_for_mtp_pos(std::size_t mtp_pos) const noexcept;

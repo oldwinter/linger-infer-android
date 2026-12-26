@@ -1,5 +1,7 @@
 #include "flash_moe/flash_moe_runtime.h"
 
+#include <optional>
+
 namespace linger::flash_moe {
 
 FlashMoeRuntime::~FlashMoeRuntime() { close(); }
@@ -69,8 +71,9 @@ void FlashMoeRuntime::close() {
 ParkMemoryStats FlashMoeRuntime::park_memory(std::uint32_t target_free_mb) {
   if (!cache_)
     return ParkMemoryStats{};
+  std::optional<BlockIoEngine::PrefetchQuiesceGuard> quiesce;
   if (io_) {
-    io_->cancel_and_drain_prefetches();
+    quiesce.emplace(*io_);
   }
   return cache_->park_memory(target_free_mb);
 }
@@ -79,6 +82,7 @@ ParkMemoryStats
 FlashMoeRuntime::handle_android_trim(std::int32_t android_trim_level) {
   if (!cache_)
     return ParkMemoryStats{};
+  std::optional<BlockIoEngine::PrefetchQuiesceGuard> quiesce;
   if (io_) {
     if (android_trim_level >= 15)
       io_->set_pressure_level(3);
@@ -89,7 +93,7 @@ FlashMoeRuntime::handle_android_trim(std::int32_t android_trim_level) {
     else
       io_->set_pressure_level(0);
     if (android_trim_level > 0) {
-      io_->cancel_and_drain_prefetches();
+      quiesce.emplace(*io_);
     }
   }
   return cache_->handle_android_trim(android_trim_level);
