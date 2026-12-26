@@ -1,0 +1,112 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: {submodules: recursive, fetch-depth: 0}
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: linger-infer-android-ccache-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', '.gitmodules') }}
+      - name: Verify locked native dependencies
+        run: python3 scripts/check_llama_commit.py && python3 scripts/check_vulkan_headers.py
+      - name: Install NDK and CMake
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          host_tag="${HOST_TAG:-linux-x86_64}"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          echo "ANDROID_HOME=$sdk" >>"$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >>"$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
+          echo "HOST_TAG=$host_tag" >>"$GITHUB_ENV"
+          echo "$sdk/cmdline-tools/latest/bin" >>"$GITHUB_PATH"
+          echo "$sdk/platform-tools" >>"$GITHUB_PATH"
+          missing=()
+          [ -d "$sdk/ndk/27.2.12479018" ] || missing+=("ndk;27.2.12479018")
+          [ -d "$sdk/cmake/3.22.1" ] || missing+=("cmake;3.22.1")
+          [ -d "$sdk/build-tools/35.0.0" ] || missing+=("build-tools;35.0.0")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            yes | "$sdkmanager" --licenses >/dev/null || true
+            "$sdkmanager" "${missing[@]}"
+          fi
+          glslc="$sdk/ndk/27.2.12479018/shader-tools/linux-x86_64/glslc"
+          if [ ! -x "$glslc" ]; then
+            glslc="$(command -v glslc || true)"
+          fi
+          if [ -z "$glslc" ]; then
+            sudo apt-get update
+            sudo apt-get install -y glslc || sudo apt-get install -y shaderc
+            glslc="$(command -v glslc)"
+          fi
+          echo "$(dirname "$glslc")" >>"$GITHUB_PATH"
+          sudo apt-get install -y ccache
+          echo "VULKAN_GLSLC_EXECUTABLE=$glslc" >>"$GITHUB_ENV"
+          vulkan_library="$sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/$host_tag/sysroot/usr/lib/aarch64-linux-android/29/libvulkan.so"
+          test -f "$vulkan_library"
+          echo "VULKAN_LIBRARY=$vulkan_library" >>"$GITHUB_ENV"
+          "$glslc" --version
+      - run: >-
+          cmake -S . -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29
+          -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
+          -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON
+          -DVulkan_INCLUDE_DIR="$GITHUB_WORKSPACE/third_party/Vulkan-Headers/include"
+          -DVulkan_GLSLC_EXECUTABLE="$VULKAN_GLSLC_EXECUTABLE"
+          -DVulkan_LIBRARY="$VULKAN_LIBRARY"
+          -DCMAKE_MAKE_PROGRAM="$ANDROID_SDK_ROOT/cmake/3.22.1/bin/ninja"
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DGGML_CPU_KLEIDIAI=ON -DGGML_VULKAN=ON -DGGML_OPENMP=OFF -DLINGER_ENABLE_LLAMA=ON
+      - run: cmake --build build-android --parallel 2
+      - name: Verify 16 KiB ELF
+        run: |
+          set -euo pipefail
+          llvm_readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$HOST_TAG/bin/llvm-readelf"
+          test -x "$llvm_readelf"
+          mapfile -t libraries < <(find build-android -type f -name '*.so' -print | sort)
+          test "${#libraries[@]}" -gt 0
+          artifacts=("${libraries[@]}")
+          test -f build-android/linger-infer-bench && artifacts+=(build-android/linger-infer-bench)
+          for so in "${artifacts[@]}"; do
+            echo "===== $so program headers ====="
+            "$llvm_readelf" -lW "$so" | awk '/LOAD/{print}'
+            echo "===== $so dynamic dependencies ====="
+            dynamic="$($llvm_readelf -d "$so")"
+            printf '%s\n' "$dynamic" | grep -E 'NEEDED|SONAME' || true
+            if printf '%s\n' "$dynamic" | grep -Eq 'Shared library: \[[^]]*/|Shared library: \[libomp\.so([.]|])'; then
+              echo "ERROR: forbidden absolute DT_NEEDED path or libomp dependency in $so" >&2
+              exit 1
+            fi
+          done
+          python3 scripts/verify_elf_16k.py build-android
+      - name: Package artifacts
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist/lib dist/include
+          cp build-android/liblinger_infer.so dist/lib/
+          cp build-android/liblinger_infer_jni.so dist/lib/
+          cp build-android/linger-infer-bench dist/
+          cp include/linger_infer_capi.h dist/include/
+          cp scripts/bench_dimensity_adb.sh dist/
+          printf '{"version":"%s","abi":"arm64-v8a","min_android_api":29}\n' "$version" > dist/manifest.json
+          tar -czf "linger-infer-android-${version}-arm64-v8a.tar.gz" -C dist .
+          cp build-android/linger-infer-bench "linger-infer-bench-${version}-arm64-v8a"
+          cp scripts/bench_dimensity_adb.sh bench_dimensity_adb.sh
+          sha256sum "linger-infer-android-${version}-arm64-v8a.tar.gz" "linger-infer-bench-${version}-arm64-v8a" bench_dimensity_adb.sh > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            linger-infer-android-*-arm64-v8a.tar.gz
+            linger-infer-bench-*-arm64-v8a
+            bench_dimensity_adb.sh
+            SHA256SUMS.txt
